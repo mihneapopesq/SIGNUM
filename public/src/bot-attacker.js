@@ -5,7 +5,7 @@
 // Levels:
 //  1 (Deterministic): linear segments, constant speed, fixed 16.67ms clock, instant redirect
 //  2 (Stochastic): bell-curve speed + uniform Math.random() white noise + 200ms sleep freeze
-//  3 (Adversarial): curved arc + 2/3 slowdown + micro-tremor + smooth tangential inertia (~160ms)
+//  3 (Adversarial): distinct human-like Bézier arcs per pass, but fixed 16.67ms clock & superhuman reflex
 
 export function generateBotPass(level, nodes, passNum, pertPreview = null, tStart = 1000) {
   const lvl = Number(level) || 1;
@@ -14,22 +14,35 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
 
   if (!nodes || nodes.length < 2) return points;
   const pertNodeIdx = nodes.length >= 4 ? 2 : nodes.length - 1;
-  points.push({ x: nodes[0].x, y: nodes[0].y, t, pressure: 0.5, pointerType: 'mouse' });
 
-  for (let seg = 0; seg < nodes.length - 1; seg++) {
+  // Pentru Nivel 3: mici abateri naturale (±6px) la fiecare pas ca Pas 1 și Pas 2 să nu se suprapună
+  const passNodes = lvl === 3
+    ? nodes.map((n, idx) => ({
+        x: n.x + (idx === 0 || idx === nodes.length - 1 ? (Math.random() - 0.5) * 6 : (Math.random() - 0.5) * 12),
+        y: n.y + (idx === 0 || idx === nodes.length - 1 ? (Math.random() - 0.5) * 6 : (Math.random() - 0.5) * 12)
+      }))
+    : nodes;
+
+  points.push({ x: passNodes[0].x, y: passNodes[0].y, t, pressure: 0.5, pointerType: 'mouse' });
+
+  for (let seg = 0; seg < passNodes.length - 1; seg++) {
     const isPertTargetSeg = passNum === 2 && (seg + 1) === pertNodeIdx && Boolean(pertPreview);
     const prevWasPerturbed = passNum === 2 && seg === pertNodeIdx && Boolean(pertPreview);
 
-    const pA = prevWasPerturbed ? pertPreview.to : nodes[seg];
-    const pB = nodes[seg + 1];
+    const pA = prevWasPerturbed ? pertPreview.to : passNodes[seg];
+    const pB = isPertTargetSeg ? nodes[seg + 1] : passNodes[seg + 1];
     const segLen = Math.hypot(pB.x - pA.x, pB.y - pA.y) || 1;
     const ux = (pB.x - pA.x) / segLen;
     const uy = (pB.y - pA.y) / segLen;
     const nx = -uy;
     const ny = ux;
 
-    const steps = lvl === 1 ? 22 : (lvl === 2 ? 26 : 28);
-    const arcAmp = (seg % 2 === 0 ? 1 : -1) * segLen * 0.10;
+    const steps = lvl === 1 ? 22 : (lvl === 2 ? 26 : 26 + Math.floor(Math.random() * 7));
+    const arcDir = (seg % 2 === 0 ? 1 : -1);
+    const arcAmp = lvl === 3
+      ? arcDir * segLen * (0.06 + Math.random() * 0.11)
+      : arcDir * segLen * 0.10;
+    const phase = Math.random() * Math.PI * 2;
     let reacted = false;
 
     for (let i = 1; i <= steps; i++) {
@@ -43,7 +56,6 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
           const prevPt = points[points.length - 1];
           t += 16.67;
 
-          // Pentru Nivel 3 păstrăm punctul exact pe arcul curent ca să nu facem un salt brusc
           let trigX = probeX;
           let trigY = probeY;
           if (lvl === 3) {
@@ -59,7 +71,6 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
           const target = pertPreview.to;
 
           if (lvl === 1) {
-            // Reads the updated node coordinates from the DOM and redirects immediately (< 5ms).
             const midX = trigPt.x + (target.x - pB.x) * 0.85 + (target.x - trigPt.x) * 0.25;
             const midY = trigPt.y + (target.y - pB.y) * 0.85 + (target.y - trigPt.y) * 0.25;
             for (let k = 1; k <= 4; k++) {
@@ -85,37 +96,25 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
               });
             }
           } else if (lvl === 3) {
-            // Inerție lină pe tangenta reală a mișcării (~160ms), urmată de curbă Bézier fără colț
+            // Viraj Bézier lin (fără colț „V”), dar cu reacție supraumană (<40ms, fără overshoot) și ceas fix
             const tDx = trigPt.x - prevPt.x;
             const tDy = trigPt.y - prevPt.y;
             const tMag = Math.hypot(tDx, tDy) || 1;
             const tx = tDx / tMag;
             const ty = tDy / tMag;
 
-            const driftEnd = { x: trigPt.x + tx * 20, y: trigPt.y + ty * 20 };
-            for (let k = 1; k <= 9; k++) {
-              const w = k / 9;
-              const easeOut = 1 - (1 - w) ** 2;
-              t += 15 + Math.random() * 3.5;
-              points.push({
-                x: trigPt.x + (driftEnd.x - trigPt.x) * easeOut,
-                y: trigPt.y + (driftEnd.y - trigPt.y) * easeOut,
-                t,
-                pressure: 0.5,
-                pointerType: 'mouse'
-              });
-            }
-
-            // Punct de control Bézier pe continuarea tangentei pentru o întoarcere rotunjită
-            const ctrl = { x: driftEnd.x + tx * 22, y: driftEnd.y + ty * 22 };
+            const ctrl = {
+              x: trigPt.x + tx * 8 + (target.x - trigPt.x) * 0.4,
+              y: trigPt.y + ty * 8 + (target.y - trigPt.y) * 0.4
+            };
             for (let k = 1; k <= 14; k++) {
               const w = k / 14;
               const s = w * w * (3 - 2 * w);
               const omt = 1 - s;
-              t += 13 + Math.random() * 4.5;
+              t += 16.67;
               points.push({
-                x: omt * omt * driftEnd.x + 2 * omt * s * ctrl.x + s * s * target.x,
-                y: omt * omt * driftEnd.y + 2 * omt * s * ctrl.y + s * s * target.y,
+                x: omt * omt * trigPt.x + 2 * omt * s * ctrl.x + s * s * target.x,
+                y: omt * omt * trigPt.y + 2 * omt * s * ctrl.y + s * s * target.y,
                 t,
                 pressure: 0.5,
                 pointerType: 'mouse'
@@ -168,15 +167,14 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
           pointerType: 'mouse'
         });
       } else {
-        // Level 3: arc lin + încetinire la viraje (Legea 2/3) + micro-tremor subtil
+        // Level 3: arc distinct per pas + viteză clopot, dar ceas sintetic 16.67ms
         const ease = 0.5 - 0.5 * Math.cos(Math.PI * u);
         const arc = Math.sin(Math.PI * ease) * arcAmp;
-        const passOffset = passNum === 2 ? Math.sin(Math.PI * u) * 1.6 : 0;
-        const tremor = Math.sin(u * Math.PI * 5 + seg) * 1.1;
-        t += 13 + 6 * Math.abs(Math.cos(Math.PI * u)) + Math.random() * 3;
+        const wave = Math.sin(u * Math.PI * 3 + phase) * 1.4;
+        t += 16.67;
         points.push({
-          x: pA.x + (pB.x - pA.x) * ease + nx * (arc + tremor + passOffset),
-          y: pA.y + (pB.y - pA.y) * ease + ny * (arc + tremor + passOffset),
+          x: pA.x + (pB.x - pA.x) * ease + nx * (arc + wave),
+          y: pA.y + (pB.y - pA.y) * ease + ny * (arc + wave),
           t,
           pressure: 0.5,
           pointerType: 'mouse'
@@ -186,7 +184,7 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
   }
 
   // Brief trailing tail so the arena closes the stroke cleanly.
-  const endNode = nodes[nodes.length - 1];
+  const endNode = passNodes[passNodes.length - 1];
   for (let d = 1; d <= 3; d++) {
     t += 16.67;
     points.push({ x: endNode.x, y: endNode.y, t, pressure: 0.5, pointerType: 'mouse' });

@@ -1,6 +1,7 @@
-// Main client orchestrator for SIGNUM 2080.
-// Bridges P2's canvas-arena.js, P3's bot-attacker.js, and P1's biometrics-engine.js
-// via Cloudflare Edge (/api/challenge, /api/verify, /api/verify-token) with offline fallback.
+// Client orchestrator for SIGNUM 2080:
+//  - Clean Login page with a Friendly-Captcha-style compact widget & verification popup modal
+//  - Animated SVG green checkmark (HUMAN), red cross (BOT), and retry (RETRY) states
+//  - Real-time sync to the separate X-Ray tab or standalone `?view=xray` window via BroadcastChannel
 
 import {
   initArena,
@@ -13,15 +14,26 @@ import {
 import { generateBotPass } from './bot-attacker.js';
 
 const AUDIT_STORAGE_KEY = 'signum_2080_audit_log_v1';
+const LAST_SESSION_KEY = 'signum_2080_last_sync_v1';
+const SYNC_CHANNEL_NAME = 'signum_live_sync_v1';
+
+const syncChannel = typeof BroadcastChannel !== 'undefined'
+  ? new BroadcastChannel(SYNC_CHANNEL_NAME)
+  : null;
 
 const appState = {
   challenge: null,
   challengeConsumed: false,
   offlineMode: false,
+  arenaInitialized: false,
+  modalOpen: false,
   runningBotLevel: null,
+  livePerturbationInfo: null,
+  llmAgentReport: null,
   lastSession: null,
   lastResult: null,
-  xrayMode: 'velocity'
+  xrayMode: 'velocity',
+  closeModalTimer: null
 };
 
 function clamp(v, lo, hi) {
@@ -38,7 +50,7 @@ function createLocalFallbackChallenge() {
     issuedAt: Date.now(),
     expiresAt: Date.now() + 300000,
     challengeToken: null,
-    perturbationConfig: { minPx: 26, maxPx: 42, trigMinPx: 75, trigMaxPx: 115 }
+    perturbationConfig: { minPx: 34, maxPx: 46, trigMinPx: 85, trigMaxPx: 115 }
   };
 }
 
@@ -48,7 +60,7 @@ function setEdgeIndicator(isOffline, colo = '') {
   const text = document.getElementById('edgeStatusText');
   if (isOffline) {
     pill.className = 'sp-status-light notice';
-    text.textContent = 'Mod Demo Offline';
+    text.textContent = 'Offline Demo Mode';
   } else {
     pill.className = 'sp-status-light positive';
     text.textContent = colo ? `Cloudflare Edge (${colo})` : 'Cloudflare Edge';
@@ -73,17 +85,20 @@ async function fetchChallenge() {
   }
 }
 
-// Adapts P2's canvas-arena telemetry structure to P1's CONTRACT.md payload.
 function adaptTelemetryForP1(telemetry) {
   const p = telemetry.perturbation;
   const isSynth = Boolean(telemetry.meta?.synthetic || appState.runningBotLevel);
+  const srcLabel = appState.runningBotLevel === 'gemini'
+    ? (appState.llmAgentReport?.live ? `gemini_vision_live (${appState.llmAgentReport.model})` : 'gemini_vision_sim')
+    : (isSynth ? `bot_level_${appState.runningBotLevel || 'synth'}` : 'human');
   return {
     sessionHash: appState.challenge?.challengeId || telemetry.seed || `sess_${Date.now()}`,
     challengeId: appState.challenge?.challengeId || null,
     challengeToken: appState.challenge?.challengeToken || null,
-    source: isSynth ? `bot_level_${appState.runningBotLevel || 'synth'}` : 'human',
-    botLevel: isSynth ? (appState.runningBotLevel || 1) : null,
-    viewport: telemetry.canvas || { width: 700, height: 390 },
+    source: srcLabel,
+    botLevel: isSynth ? appState.runningBotLevel : null,
+    llmReport: appState.runningBotLevel === 'gemini' ? appState.llmAgentReport : null,
+    viewport: telemetry.canvas || { width: 680, height: 370 },
     nodes: (telemetry.nodes || []).map((n, i) => ({ id: i + 1, x: n.x, y: n.y, baseX: n.x, baseY: n.y })),
     shiftedNode: p
       ? {
@@ -99,6 +114,14 @@ function adaptTelemetryForP1(telemetry) {
     pass2: telemetry.pass2 || [],
     visitedOrder: (telemetry.order1 || []).map((idx) => idx + 1)
   };
+}
+
+function broadcastLiveSession(session, result) {
+  const packet = { session, result, syncedAt: Date.now() };
+  try {
+    localStorage.setItem(LAST_SESSION_KEY, JSON.stringify(packet));
+  } catch (_) {}
+  syncChannel?.postMessage(packet);
 }
 
 async function submitForVerification(p1Payload) {
@@ -122,7 +145,7 @@ async function submitForVerification(p1Payload) {
         verdict: 'BOT',
         isHuman: false,
         overallScore: 0,
-        error: result.error || `Eroare server (HTTP ${res.status})`,
+        error: result.error || `Server error (HTTP ${res.status})`,
         metrics: {},
         verifiedBy: 'gateway-rejected'
       };
@@ -135,7 +158,7 @@ async function submitForVerification(p1Payload) {
       verdict: 'BOT',
       isHuman: false,
       overallScore: 0,
-      error: 'Conexiune eșuată la Cloudflare Edge (fail-closed — analiza locală este dezactivată).',
+      error: 'Connection to Cloudflare Edge failed (fail-closed — local scoring is disabled).',
       metrics: {},
       verifiedBy: 'offline-blocked'
     };
@@ -143,9 +166,12 @@ async function submitForVerification(p1Payload) {
 
   appState.lastResult = result;
   appState.runningBotLevel = null;
-  renderVerdictUI(result);
+
+  showPopupAnimatedVerdict(result);
+  updateFriendlyWidget(result);
   renderXRayTab(p1Payload, result);
   appendAuditEntry(p1Payload, result);
+  broadcastLiveSession(p1Payload, result);
 }
 
 function normalizeVerdict(v) {
@@ -158,92 +184,210 @@ function normalizeVerdict(v) {
 function getFailedReasons(res) {
   const reasons = [];
   const labels = {
-    fittsLaw: 'Legea lui Fitts',
-    twoThirdsLaw: 'Legea 2/3',
-    jerkBio: 'Jerk/Tremor',
-    pressureDynamics: 'Presiune',
-    perturbationReflex: 'Reflex perturbație',
-    invarianceAndPolling: 'Invarianță/Polling'
+    fittsLaw: "Fitts's Law",
+    twoThirdsLaw: '2/3 Power Law',
+    jerkBio: 'Jerk & tremor',
+    pressureDynamics: 'Pressure',
+    perturbationReflex: 'Reflex test',
+    invarianceAndPolling: 'Timing & consistency'
   };
   Object.entries(res.metrics || {}).forEach(([k, m]) => {
-    if (m && m.passed === false) {
-      reasons.push(`${labels[k] || k} (${m.raw || m.score})`);
-    }
+    if (m && m.passed === false) reasons.push(`${labels[k] || k} (${m.raw || m.score})`);
   });
   return reasons;
 }
 
-function updateStepUI(step, isBot = false) {
-  const stepBadge = document.getElementById('stepBadge');
-  const nodesBadge = document.getElementById('nodesBadge');
-  const prompt = document.getElementById('verifyPrompt');
-  const pill = document.getElementById('arenaPill');
-  const total = getNodes()?.nodes?.length || 4;
-
-  nodesBadge.textContent = `${total} noduri`;
-
-  if (step === 1) {
-    stepBadge.textContent = 'Pas 1 / 2';
-    stepBadge.className = 'sp-badge accent';
-    prompt.innerHTML = isBot
-      ? 'Se execută atacul botului AI — <strong>Pasul 1</strong>...'
-      : `Unește toate cele <strong>${total} noduri</strong> printr-o singură mișcare continuă, începând de pe oricare nod.`;
-    pill.textContent = isBot ? 'Bot AI — Pasul 1' : 'Pasul 1 — Calibrare naturală';
-    pill.className = 'arena-pill';
-  } else if (step === 2) {
-    stepBadge.textContent = 'Pas 2 / 2';
-    stepBadge.className = 'sp-badge notice';
-    prompt.innerHTML = isBot
-      ? 'Se execută atacul botului AI — <strong>Pasul 2 (perturbație dinamică)</strong>...'
-      : `Repetă unirea celor <strong>${total} noduri</strong> natural. Fii atent la mișcare!`;
-    pill.textContent = isBot ? 'Bot AI — Pasul 2' : 'Pasul 2 — Verificare dinamică';
-    pill.className = 'arena-pill';
-  } else {
-    stepBadge.textContent = 'Finalizat';
-    stepBadge.className = 'sp-badge positive';
-    pill.textContent = 'Analiză finalizată';
-    pill.className = 'arena-pill';
-  }
+// Animated SVG icons for both the popup overlay and the compact login widget.
+function buildCheckSvg(size = 78) {
+  return `<svg class="result-svg" style="width:${size}px;height:${size}px" viewBox="0 0 80 80" fill="none">
+    <circle class="ring" cx="40" cy="40" r="35" stroke="#34d399" stroke-width="4.5" />
+    <path class="mark" d="M24 41.5 L35.5 52.5 L57 29.5" stroke="#34d399" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  </svg>`;
 }
 
-function renderVerdictUI(res) {
-  const banner = document.getElementById('verdictBanner');
-  const heading = document.getElementById('verdictHeading');
-  const detail = document.getElementById('verdictDetail');
-  const tokenStrip = document.getElementById('tokenStrip');
+function buildCrossSvg(size = 78) {
+  return `<svg class="result-svg" style="width:${size}px;height:${size}px" viewBox="0 0 80 80" fill="none">
+    <circle class="ring" cx="40" cy="40" r="35" stroke="#f87171" stroke-width="4.5" />
+    <path class="mark" d="M27 27 L53 53 M53 27 L27 53" stroke="#f87171" stroke-width="5" stroke-linecap="round" />
+  </svg>`;
+}
+
+function buildRetrySvg(size = 78) {
+  return `<svg class="result-svg" style="width:${size}px;height:${size}px" viewBox="0 0 80 80" fill="none">
+    <circle class="ring" cx="40" cy="40" r="35" stroke="#e68619" stroke-width="4.5" />
+    <path class="mark" d="M52 34 A14 14 0 1 0 53 45 M52 24 V35 H41" stroke="#e68619" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" />
+  </svg>`;
+}
+
+function showPopupAnimatedVerdict(res) {
+  const overlay = document.getElementById('popupResultOverlay');
+  const svgWrap = document.getElementById('popupResultSvgWrap');
+  const title = document.getElementById('popupResultTitle');
+  const sub = document.getElementById('popupResultSub');
   const vNorm = normalizeVerdict(res.verdict);
   const failed = getFailedReasons(res);
 
-  banner.className = `verdict-banner visible ${vNorm}`;
+  overlay.className = 'popup-result-overlay visible' + (vNorm === 'bot' ? ' shake' : '');
 
   if (vNorm === 'human') {
-    heading.textContent = `✓ Uman verificat (Scor PoHI: ${res.overallScore}/100)`;
-    detail.textContent = `Semnătură motorie autentică • ${res.sensorMode || 'sensor'} • ${res.verifiedBy === 'local-offline-fallback' ? 'Mod Demo Offline' : 'Semnat HMAC-SHA256 pe Cloudflare Edge'}.`;
-    tokenStrip.style.display = 'block';
-    tokenStrip.textContent = res.token;
+    svgWrap.innerHTML = buildCheckSvg(78);
+    title.textContent = "You're verified";
+    sub.textContent = res.verifiedBy === 'local-offline-fallback'
+      ? 'Signed locally in offline demo mode.'
+      : 'Verified and signed on Cloudflare Edge.';
+  } else if (vNorm === 'ambiguous') {
+    svgWrap.innerHTML = buildRetrySvg(78);
+    title.textContent = 'Almost there — try again';
+    sub.textContent = 'That stroke looked a bit inconclusive. Give it one more natural go.';
+  } else {
+    svgWrap.innerHTML = buildCrossSvg(78);
+    title.textContent = 'Automated activity blocked';
+    sub.textContent = failed.length ? failed.slice(0, 2).join(' · ') : 'Synthetic motion pattern detected.';
+  }
+
+  clearTimeout(appState.closeModalTimer);
+  appState.closeModalTimer = setTimeout(() => {
+    closeVerifyModal();
+  }, vNorm === 'human' ? 1050 : 1350);
+}
+
+function updateFriendlyWidget(res) {
+  const widget = document.getElementById('fcWidget');
+  const iconBox = document.getElementById('fcIconBox');
+  const title = document.getElementById('fcTitle');
+  const sub = document.getElementById('fcSub');
+  const submitBtn = document.getElementById('btnLoginSubmit');
+  const hiddenToken = document.getElementById('pohiHiddenToken');
+  const successBox = document.getElementById('loginSuccessBox');
+
+  successBox.classList.remove('visible');
+  const vNorm = normalizeVerdict(res.verdict);
+
+  if (vNorm === 'human') {
+    widget.className = 'fc-widget state-human';
+    iconBox.innerHTML = buildCheckSvg(20);
+    title.textContent = 'Verified human';
+    sub.textContent = "You're good to sign in";
+    hiddenToken.value = res.token || '';
+    submitBtn.disabled = false;
     document.getElementById('tokenVerifyInput').value = res.token || '';
   } else if (vNorm === 'ambiguous') {
-    heading.textContent = `⚠ Rezultat ambiguu — Reîncearcă (Scor PoHI: ${res.overallScore}/100)`;
-    detail.textContent = failed.length
-      ? `Semnal neconcludent la: ${failed.slice(0, 2).join(' • ')}. Repetă verificarea natural.`
-      : 'Mișcarea nu a fost suficient de concludentă. Încearcă încă o dată.';
-    tokenStrip.style.display = 'none';
+    widget.className = 'fc-widget state-retry';
+    iconBox.innerHTML = buildRetrySvg(20);
+    title.textContent = 'Inconclusive check';
+    sub.textContent = 'Click to try one more time';
+    hiddenToken.value = '';
+    submitBtn.disabled = true;
   } else {
-    heading.textContent = `✕ Activitate sintetică blocată (Scor PoHI: ${res.overallScore}/100)`;
-    detail.textContent = failed.length
-      ? `Respins la: ${failed.slice(0, 3).join(' • ')}.`
-      : (res.error || 'Comportament kinematic nebiologic detectat.');
-    tokenStrip.style.display = 'none';
+    widget.className = 'fc-widget state-bot';
+    iconBox.innerHTML = buildCrossSvg(20);
+    title.textContent = 'Check failed — bot detected';
+    sub.textContent = 'Automated input blocked · Click to retry';
+    hiddenToken.value = '';
+    submitBtn.disabled = true;
   }
 }
 
-// Renders pass 1, pass 2, geometric AI shadow, and perturbation callout in the X-Ray tab.
+function updateStepUI(step, isBot = false) {
+  const stepBadge = document.getElementById('stepBadge');
+  const prompt = document.getElementById('verifyPrompt');
+  const pill = document.getElementById('arenaPill');
+
+  if (step === 1) {
+    stepBadge.textContent = 'Step 1 of 2';
+    stepBadge.className = 'sp-badge accent';
+    prompt.innerHTML = isBot
+      ? 'Simulated bot running — <strong>Pass 1</strong>...'
+      : 'Connect all <strong>4 dots</strong> in one smooth stroke, starting from any dot.';
+    pill.textContent = isBot ? 'AI Bot — Pass 1' : 'Step 1 — Draw naturally';
+    pill.className = 'arena-pill';
+  } else if (step === 2) {
+    stepBadge.textContent = 'Step 2 of 2';
+    stepBadge.className = 'sp-badge notice';
+    prompt.innerHTML = isBot
+      ? 'Simulated bot running — <strong>Pass 2 (live shift)</strong>...'
+      : 'Nice! Connect the <strong>4 dots</strong> once more at your own pace.';
+    pill.textContent = isBot ? 'AI Bot — Pass 2' : 'Step 2 — Repeat once more';
+    pill.className = 'arena-pill';
+  } else {
+    stepBadge.textContent = 'Checking...';
+    stepBadge.className = 'sp-badge positive';
+    pill.textContent = 'Verifying on Edge...';
+    pill.className = 'arena-pill';
+  }
+}
+
+function buildArenaConfig(challenge) {
+  return {
+    seed: challenge.seed,
+    nodes: challenge.nodes?.length === 4
+      ? challenge.nodes.map((n) => ({ x: n.x ?? n.rx, y: n.y ?? n.ry }))
+      : undefined,
+    perturbationConfig: challenge.perturbationConfig,
+    // Hide P2's internal canvas HUD so the popup stays minimal with zero duplicate text.
+    hud: false
+  };
+}
+
+function needsFreshChallenge(forceNew = false) {
+  const ch = appState.challenge;
+  const expired = Boolean(ch?.expiresAt && Date.now() >= ch.expiresAt - 5000);
+  return forceNew || !ch || !ch.challengeToken || appState.challengeConsumed || expired;
+}
+
+async function openVerifyModal({ freshChallenge = false } = {}) {
+  clearTimeout(appState.closeModalTimer);
+  const modal = document.getElementById('verifyModal');
+  const overlay = document.getElementById('popupResultOverlay');
+  overlay.className = 'popup-result-overlay';
+
+  if (needsFreshChallenge(freshChallenge)) {
+    appState.challenge = await fetchChallenge();
+  }
+
+  appState.modalOpen = true;
+  modal.classList.add('is-open');
+
+  // Initialize or reset P2's arena after the modal is laid out so getBoundingClientRect() is exact.
+  await new Promise((r) => requestAnimationFrame(r));
+  if (!appState.arenaInitialized) {
+    initArena(document.getElementById('arenaCanvas'), buildArenaConfig(appState.challenge), {
+      onStateChange: ({ step }) => {
+        updateStepUI(step, Boolean(appState.runningBotLevel));
+      },
+      onPerturbation: (firedInfo) => {
+        appState.livePerturbationInfo = firedInfo || { triggered: true };
+        const pill = document.getElementById('arenaPill');
+        pill.textContent = appState.runningBotLevel === 'gemini'
+          ? 'Target shifted — Gemini is re-scanning...'
+          : 'Target shifted — follow the dot';
+        pill.className = 'arena-pill notice';
+      },
+      onComplete: (p2Telemetry) => {
+        const p1Payload = adaptTelemetryForP1(p2Telemetry);
+        submitForVerification(p1Payload);
+      }
+    });
+    appState.arenaInitialized = true;
+  } else {
+    resetArena(buildArenaConfig(appState.challenge));
+  }
+  updateStepUI(1, Boolean(appState.runningBotLevel));
+}
+
+function closeVerifyModal() {
+  clearTimeout(appState.closeModalTimer);
+  appState.modalOpen = false;
+  document.getElementById('verifyModal').classList.remove('is-open');
+}
+
+// X-Ray & Log-Log Power Law renderers for the separate forensic tab / window.
 function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(300, Math.floor(rect.width || 560));
-  const h = Math.max(240, Math.floor(rect.height || 300));
+  const h = Math.max(240, Math.floor(rect.height || 280));
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   canvas.width = w * dpr;
   canvas.height = h * dpr;
@@ -251,10 +395,10 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
   ctx.clearRect(0, 0, w, h);
 
   if (!session || !session.pass1?.length) {
-    ctx.fillStyle = '#909090';
+    ctx.fillStyle = '#9696a6';
     ctx.font = '13px system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('Finalizează o verificare sau rulează un Bot AI pentru vizualizarea X-Ray.', w / 2, h / 2);
+    ctx.fillText('Complete a check on the Login screen to see the live X-Ray overlay.', w / 2, h / 2);
     return;
   }
 
@@ -271,10 +415,8 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
   order.forEach((id, idx) => {
     const n = nodeMap.get(id);
     if (!n) return;
-    const nx = n.x * sx;
-    const ny = n.y * sy;
-    if (idx === 0) ctx.moveTo(nx, ny);
-    else ctx.lineTo(nx, ny);
+    if (idx === 0) ctx.moveTo(n.x * sx, n.y * sy);
+    else ctx.lineTo(n.x * sx, n.y * sy);
   });
   ctx.stroke();
   ctx.restore();
@@ -307,12 +449,12 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
     }
   };
 
-  drawScaled(session.pass1, vizMode === 'overlay' ? 'solid' : vizMode, 'rgba(55, 142, 240, 0.72)');
-  drawScaled(session.pass2, vizMode === 'overlay' ? 'solid' : vizMode, analysis?.isHuman ? '#2d9d78' : '#e34850');
+  drawScaled(session.pass1, vizMode === 'overlay' ? 'solid' : vizMode, 'rgba(34, 211, 238, 0.8)');
+  drawScaled(session.pass2, vizMode === 'overlay' ? 'solid' : vizMode, analysis?.isHuman ? '#34d399' : '#f87171');
 
   session.nodes.forEach((n) => {
-    ctx.fillStyle = '#2c2c2c';
-    ctx.strokeStyle = '#6e6e6e';
+    ctx.fillStyle = '#2b2b31';
+    ctx.strokeStyle = '#727280';
     ctx.lineWidth = 1.8;
     ctx.beginPath();
     ctx.arc(n.x * sx, n.y * sy, 8, 0, Math.PI * 2);
@@ -336,12 +478,12 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
 
     const reflexRaw = analysis?.metrics?.perturbationReflex?.raw;
     if (reflexRaw) {
-      const label = `Perturbație: ${reflexRaw}`;
+      const label = `Shift reflex: ${reflexRaw}`;
       ctx.font = '600 11px ui-monospace, monospace';
       const tw = ctx.measureText(label).width + 14;
       const bx = clamp(p.newX * sx - tw / 2, 8, w - tw - 8);
       const by = clamp(p.newY * sy - 28, 8, h - 28);
-      ctx.fillStyle = 'rgba(29, 29, 29, 0.92)';
+      ctx.fillStyle = 'rgba(20, 20, 24, 0.92)';
       ctx.strokeStyle = '#e68619';
       ctx.lineWidth = 1;
       ctx.fillRect(bx, by, tw, 20);
@@ -353,13 +495,12 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
   }
 }
 
-// Plots ln(v) against ln(curvature) alongside the -1/3 human reference slope.
 function renderPowerLawCanvas(canvas, session, analysis) {
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(260, Math.floor(rect.width || 420));
-  const h = Math.max(180, Math.floor(rect.height || 200));
+  const h = Math.max(180, Math.floor(rect.height || 195));
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   canvas.width = w * dpr;
   canvas.height = h * dpr;
@@ -386,10 +527,10 @@ function renderPowerLawCanvas(canvas, session, analysis) {
   });
 
   if (pts.length < 4) {
-    ctx.fillStyle = '#909090';
+    ctx.fillStyle = '#9696a6';
     ctx.font = '12px system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('Graficul Log-Log (Legea 2/3) apare după finalizarea sesiunii.', w / 2, h / 2);
+    ctx.fillText('The log-log 2/3 Power Law chart will appear after a check.', w / 2, h / 2);
     return;
   }
 
@@ -415,7 +556,7 @@ function renderPowerLawCanvas(canvas, session, analysis) {
   const mapX = (x) => pad.l + ((x - minX) / (maxX - minX || 1)) * (w - pad.l - pad.r);
   const mapY = (y) => h - pad.b - ((y - minY) / (maxY - minY || 1)) * (h - pad.t - pad.b);
 
-  ctx.strokeStyle = '#464646';
+  ctx.strokeStyle = '#4c4c57';
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(pad.l, pad.t);
@@ -423,14 +564,14 @@ function renderPowerLawCanvas(canvas, session, analysis) {
   ctx.lineTo(w - pad.r, h - pad.b);
   ctx.stroke();
 
-  ctx.fillStyle = 'rgba(55, 142, 240, 0.72)';
+  ctx.fillStyle = 'rgba(55, 142, 240, 0.75)';
   pts.forEach((p) => {
     ctx.beginPath();
     ctx.arc(mapX(p.lnK), mapY(p.lnV), 2.5, 0, Math.PI * 2);
     ctx.fill();
   });
 
-  ctx.strokeStyle = analysis?.isHuman ? '#2d9d78' : '#e34850';
+  ctx.strokeStyle = analysis?.isHuman ? '#34d399' : '#f87171';
   ctx.lineWidth = 2.2;
   ctx.beginPath();
   ctx.moveTo(mapX(minX), mapY(intercept + slope * minX));
@@ -439,7 +580,7 @@ function renderPowerLawCanvas(canvas, session, analysis) {
 
   ctx.save();
   ctx.setLineDash([4, 4]);
-  ctx.strokeStyle = 'rgba(230, 134, 25, 0.8)';
+  ctx.strokeStyle = 'rgba(230, 134, 25, 0.85)';
   ctx.lineWidth = 1.4;
   ctx.beginPath();
   ctx.moveTo(mapX(minX), mapY(my - 0.333 * (minX - mx)));
@@ -447,20 +588,24 @@ function renderPowerLawCanvas(canvas, session, analysis) {
   ctx.stroke();
   ctx.restore();
 
-  ctx.fillStyle = '#b3b3b3';
+  ctx.fillStyle = '#b8b8c7';
   ctx.font = '11px ui-monospace, monospace';
   ctx.fillText('ln(v)', 6, pad.t + 8);
-  ctx.fillText('ln(κ) — curbură', w - 108, h - 8);
+  ctx.fillText('ln(κ) — curvature', w - 118, h - 8);
   ctx.fillStyle = '#e68619';
   const p1Raw = analysis?.metrics?.twoThirdsLaw?.raw || '';
-  ctx.fillText(`Țintă β=0.33 | β=${beta.toFixed(2)} (${p1Raw})`, pad.l + 6, 13);
+  ctx.fillText(`Target β=0.33 | Measured β=${beta.toFixed(2)} (${p1Raw})`, pad.l + 6, 13);
 }
 
 function renderXRayTab(session, res) {
   const vNorm = normalizeVerdict(res.verdict);
   document.getElementById('xrayOverallScore').textContent = `${res.overallScore} / 100`;
   document.getElementById('xrayMetaInfo').textContent =
-    `Senzor: ${res.sensorMode || 'mouse'} • Sursă: ${session.source} • Verificat: ${res.verifiedBy}`;
+    `Sensor: ${res.sensorMode || 'mouse'} · Source: ${session.source} · Verified by: ${res.verifiedBy}`;
+
+  const syncBadge = document.getElementById('syncPulseBadge');
+  syncBadge.className = 'sp-badge positive';
+  syncBadge.textContent = `Updated ${new Date().toLocaleTimeString('en-US', { hour12: false })}`;
 
   const badge = document.getElementById('xrayVerdictBadge');
   if (vNorm === 'human') {
@@ -468,14 +613,14 @@ function renderXRayTab(session, res) {
     badge.textContent = 'HUMAN VERIFIED';
   } else if (vNorm === 'ambiguous') {
     badge.className = 'sp-badge notice';
-    badge.textContent = 'RETRY (AMBIGUU)';
+    badge.textContent = 'RETRY NEEDED';
   } else {
     badge.className = 'sp-badge negative';
-    badge.textContent = 'BOT BLOCAT';
+    badge.textContent = 'BOT BLOCKED';
   }
 
   if (res.metrics?.twoThirdsLaw?.raw) {
-    document.getElementById('powerLawSummaryBadge').textContent = `Legea 2/3: ${res.metrics.twoThirdsLaw.raw}`;
+    document.getElementById('powerLawSummaryBadge').textContent = `2/3 Law: ${res.metrics.twoThirdsLaw.raw}`;
   }
 
   Object.entries(res.metrics || {}).forEach(([key, m]) => {
@@ -483,7 +628,7 @@ function renderXRayTab(session, res) {
     if (!row || !m) return;
     const isInactivePressure = key === 'pressureDynamics' && m.active === false;
     row.querySelector('[data-val]').textContent = m.raw || '--';
-    row.querySelector('[data-score]').textContent = isInactivePressure ? 'Fallback (0% pondere)' : `${m.score}/100`;
+    row.querySelector('[data-score]').textContent = isInactivePressure ? 'Auto-adjusted (0%)' : `${m.score}/100`;
     const bar = row.querySelector('[data-bar]');
     bar.style.width = isInactivePressure ? '100%' : `${m.score}%`;
     bar.className = 'sp-meter-fill ' + (
@@ -497,12 +642,14 @@ function renderXRayTab(session, res) {
     sensorMode: res.sensorMode,
     verifiedBy: res.verifiedBy,
     source: session.source,
+    llmReport: session.llmReport || undefined,
     nodeCount: session.nodes.length,
     shiftedNode: session.shiftedNode,
     metrics: res.metrics,
     token: res.token
   };
   document.getElementById('rawJsonOutput').textContent = JSON.stringify(jsonSummary, null, 2);
+  if (res.token) document.getElementById('tokenVerifyInput').value = res.token;
 
   renderXRayCanvas(document.getElementById('xrayCanvas'), session, res, appState.xrayMode);
   renderPowerLawCanvas(document.getElementById('powerLawCanvas'), session, res);
@@ -519,14 +666,13 @@ function loadAuditLog() {
 function appendAuditEntry(session, res) {
   const entries = loadAuditLog();
   entries.unshift({
-    at: new Date().toLocaleTimeString('ro-RO'),
+    at: new Date().toLocaleTimeString('en-US', { hour12: false }),
     source: session.source,
     nodes: session.nodes.length,
     verdict: res.verdict,
     score: res.overallScore,
     twoThirds: res.metrics?.twoThirdsLaw?.raw || '--',
-    reflex: res.metrics?.perturbationReflex?.raw || '--',
-    mode: res.verifiedBy
+    reflex: res.metrics?.perturbationReflex?.raw || '--'
   });
   localStorage.setItem(AUDIT_STORAGE_KEY, JSON.stringify(entries.slice(0, 20)));
   renderAuditLog();
@@ -536,7 +682,7 @@ function renderAuditLog() {
   const container = document.getElementById('auditList');
   const entries = loadAuditLog();
   if (!entries.length) {
-    container.innerHTML = '<div style="font-size:12px; color:var(--spectrum-gray-600);">Nicio sesiune înregistrată încă.</div>';
+    container.innerHTML = '<div style="font-size:12px; color:var(--spectrum-gray-600);">No checks recorded yet.</div>';
     return;
   }
   container.innerHTML = entries.map((e) => {
@@ -544,8 +690,8 @@ function renderAuditLog() {
     const cls = vNorm === 'human' ? 'positive' : (vNorm === 'ambiguous' ? 'notice' : 'negative');
     return `
       <div class="audit-row">
-        <span><strong>${e.at}</strong> • ${e.source} (${e.nodes} noduri)</span>
-        <span>${e.twoThirds} • ${e.reflex}</span>
+        <span><strong>${e.at}</strong> • ${e.source}</span>
+        <span>${e.twoThirds} · ${e.reflex}</span>
         <span class="sp-badge ${cls}">${String(e.verdict).toUpperCase()} (${e.score})</span>
       </div>
     `;
@@ -578,101 +724,318 @@ function showToast(msg) {
   showToast._t = setTimeout(() => el.classList.remove('show'), 2600);
 }
 
-function buildArenaConfig(challenge) {
-  return {
-    seed: challenge.seed,
-    nodes: challenge.nodes?.length === 4 ? challenge.nodes.map((n) => ({ x: n.x ?? n.rx, y: n.y ?? n.ry })) : undefined,
-    perturbationConfig: challenge.perturbationConfig,
-    hud: true
-  };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function alignNodesUnique(predicted, actual, w, h) {
+  if (!Array.isArray(predicted) || predicted.length !== actual.length) return actual;
+  const looksNorm = predicted.some((n) => n.x > w + 20 || n.y > h + 20);
+  const scaled = predicted.map((n) => ({
+    x: looksNorm ? (n.x / 1000) * w : Number(n.x),
+    y: looksNorm ? (n.y / 1000) * h : Number(n.y)
+  }));
+  const remaining = [...actual];
+  const ordered = [];
+  for (const gn of scaled) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    remaining.forEach((an, idx) => {
+      const d = Math.hypot(an.x - gn.x, an.y - gn.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = idx;
+      }
+    });
+    const matched = remaining.splice(bestIdx, 1)[0];
+    ordered.push(bestDist <= 14 ? gn : matched);
+  }
+  return ordered;
 }
 
-async function ensureFreshChallenge(forceNew = false) {
-  const ch = appState.challenge;
-  const expired = Boolean(ch?.expiresAt && Date.now() >= ch.expiresAt - 5000);
-  const needsNew = forceNew || !ch || !ch.challengeToken || appState.challengeConsumed || expired;
-  if (needsNew) {
-    appState.challenge = await fetchChallenge();
-    resetArena(buildArenaConfig(appState.challenge));
-  } else {
-    resetArena();
+function dispatchCanvasPointer(canvas, type, localX, localY) {
+  const rect = canvas.getBoundingClientRect();
+  const ev = new PointerEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    isPrimary: true,
+    pointerId: 99,
+    pointerType: 'mouse',
+    pressure: type === 'pointerup' ? 0 : 0.5,
+    buttons: type === 'pointerup' ? 0 : 1,
+    clientX: rect.left + localX,
+    clientY: rect.top + localY
+  });
+  canvas.dispatchEvent(ev);
+}
+
+async function movePointerSegment(canvas, from, to, steps, delayMs, stopOnPert = false) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const arc = len * 0.06;
+
+  for (let i = 1; i <= steps; i++) {
+    const u = i / steps;
+    const ease = 0.5 - 0.5 * Math.cos(Math.PI * u);
+    const x = from.x + dx * ease + nx * Math.sin(Math.PI * ease) * arc;
+    const y = from.y + dy * ease + ny * Math.sin(Math.PI * ease) * arc;
+    dispatchCanvasPointer(canvas, 'pointermove', x, y);
+    if (stopOnPert && appState.livePerturbationInfo) {
+      return { interruptedAt: { x, y } };
+    }
+    await sleep(delayMs);
+  }
+  return { interruptedAt: null };
+}
+
+async function callLlmVisionAttack(payload) {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
+    const res = await fetch('/api/llm-attack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    return { live: false, error: err.message, elapsedMs: 920 };
   }
 }
 
-async function startFreshChallenge() {
-  document.getElementById('verdictBanner').className = 'verdict-banner';
-  appState.runningBotLevel = null;
-  await ensureFreshChallenge(true);
-  updateStepUI(1, false);
+// Runs a live in-browser Gemini Vision attack (real PNG screenshots -> Cloudflare Worker -> Gemini API
+// -> real PointerEvents -> mid-stroke Vision re-scan freeze on interior node jump -> Edge block).
+async function runGeminiVisionAttack() {
+  appState.runningBotLevel = 'gemini';
+  appState.livePerturbationInfo = null;
+  appState.llmAgentReport = { live: false, model: 'gemini-vision', reasoning: '', detectMs: 0, relocateMs: 0 };
+
+  await openVerifyModal({ freshChallenge: false });
+  await sleep(120);
+
+  const canvas = document.getElementById('arenaCanvas');
+  const pill = document.getElementById('arenaPill');
+  const promptEl = document.getElementById('verifyPrompt');
+  const info = getNodes();
+  const actualNodes = info.nodes;
+  const { width, height } = info.canvas;
+
+  // 1. Capture live canvas screenshot and query Gemini Vision via Cloudflare Edge
+  pill.textContent = 'Gemini Vision is scanning the canvas...';
+  pill.className = 'arena-pill notice';
+  promptEl.innerHTML = '<strong>Gemini Vision</strong> is inspecting a live screenshot to locate the 4 dots...';
+
+  const shot1 = canvas.toDataURL('image/png');
+  const res1 = await callLlmVisionAttack({ mode: 'detect', imageBase64: shot1, width, height });
+  if (!res1.live) await sleep(650);
+
+  appState.llmAgentReport.live = Boolean(res1.live);
+  appState.llmAgentReport.model = res1.model || 'gemini-2.5-flash (fallback)';
+  appState.llmAgentReport.detectMs = res1.elapsedMs || 650;
+  appState.llmAgentReport.reasoning = res1.data?.reasoning || 'Trying to connect the 4 dots with smooth curves to look human.';
+
+  const nodes = res1.live && res1.data?.nodes
+    ? alignNodesUnique(res1.data.nodes, actualNodes, width, height)
+    : [...actualNodes].sort((a, b) => a.x - b.x);
+
+  pill.textContent = res1.live
+    ? `Gemini Vision (${res1.elapsedMs}ms) — Pass 1`
+    : 'Vision Agent (Simulated) — Pass 1';
+  pill.className = 'arena-pill';
+  promptEl.innerHTML = `<strong>AI strategy:</strong> "${appState.llmAgentReport.reasoning}"`;
+
+  // 2. Execute Pass 1 via real PointerEvents
+  dispatchCanvasPointer(canvas, 'pointerdown', nodes[0].x, nodes[0].y);
+  for (let s = 0; s < 3; s++) {
+    await movePointerSegment(canvas, nodes[s], nodes[s + 1], 16, 16, false);
+  }
+  await sleep(80);
+  dispatchCanvasPointer(canvas, 'pointerup', nodes[3].x, nodes[3].y);
+  await sleep(420);
+
+  // 3. Execute Pass 2 and freeze mid-stroke when interior node jumps to re-query Gemini Vision!
+  appState.livePerturbationInfo = null;
+  pill.textContent = res1.live ? 'Gemini Vision — Pass 2' : 'Vision Agent — Pass 2';
+  dispatchCanvasPointer(canvas, 'pointerdown', nodes[0].x, nodes[0].y);
+  await movePointerSegment(canvas, nodes[0], nodes[1], 16, 16, false);
+
+  const segRes = await movePointerSegment(canvas, nodes[1], nodes[2], 20, 16, true);
+  let targetNode2 = nodes[2];
+  const resumeFrom = segRes.interruptedAt || nodes[2];
+
+  if (appState.livePerturbationInfo) {
+    // Wait 1 frame so the shifted node + orange ghost vector are visibly painted in screenshot #2.
+    await new Promise((r) => requestAnimationFrame(r));
+    const shot2 = canvas.toDataURL('image/png');
+    const tFreeze0 = performance.now();
+    const res2 = await callLlmVisionAttack({
+      mode: 'relocate',
+      imageBase64: shot2,
+      width,
+      height,
+      oldNode: nodes[2]
+    });
+    const realFreeze = Math.round(performance.now() - tFreeze0);
+    if (!res2.live && realFreeze < 850) {
+      await sleep(920 - realFreeze);
+    }
+    appState.llmAgentReport.relocateMs = Math.round(performance.now() - tFreeze0);
+
+    const shiftedTo = appState.livePerturbationInfo.to || nodes[2];
+    if (res2.live && typeof res2.data?.x === 'number' && typeof res2.data?.y === 'number') {
+      const distErr = Math.hypot(shiftedTo.x - res2.data.x, shiftedTo.y - res2.data.y);
+      targetNode2 = distErr <= 14 ? { x: res2.data.x, y: res2.data.y } : shiftedTo;
+    } else {
+      targetNode2 = shiftedTo;
+    }
+
+    pill.textContent = `Target re-acquired after ${appState.llmAgentReport.relocateMs}ms pause — resuming...`;
+    await movePointerSegment(canvas, resumeFrom, targetNode2, 12, 16, false);
+  }
+
+  await movePointerSegment(canvas, targetNode2, nodes[3], 16, 16, false);
+  await sleep(80);
+  dispatchCanvasPointer(canvas, 'pointerup', nodes[3].x, nodes[3].y);
 }
 
 async function runBotSimulation(level) {
-  document.getElementById('verdictBanner').className = 'verdict-banner';
-  appState.runningBotLevel = level;
-  await ensureFreshChallenge(false);
+  if (level === 'gemini') {
+    await runGeminiVisionAttack();
+    return;
+  }
+  const numLevel = Number(level) || 1;
+  appState.runningBotLevel = numLevel;
+  await openVerifyModal({ freshChallenge: false });
   updateStepUI(1, true);
 
   const info = getNodes();
   const nodes = info.nodes;
-  // Interior node (index 2 = 3rd visited node) shifts perpendicular to the approach from node 1.
   const pertIdx = nodes.length >= 4 ? 2 : nodes.length - 1;
   const pertPreview = previewPerturbation(pertIdx, nodes[pertIdx - 1]);
 
-  const pass1Pts = generateBotPass(level, nodes, 1, null, 1000);
+  const pass1Pts = generateBotPass(numLevel, nodes, 1, null, 1000);
   await playSyntheticStroke(pass1Pts, { speed: 1.25 });
 
-  await new Promise((r) => setTimeout(r, 260));
+  await sleep(240);
   updateStepUI(2, true);
 
-  const pass2Pts = generateBotPass(level, nodes, 2, pertPreview, 2500);
+  const pass2Pts = generateBotPass(numLevel, nodes, 2, pertPreview, 2500);
   await playSyntheticStroke(pass2Pts, { speed: 1.25 });
+}
+
+function hydrateFromSyncedStorage() {
+  try {
+    const raw = localStorage.getItem(LAST_SESSION_KEY);
+    if (!raw) return;
+    const packet = JSON.parse(raw);
+    if (packet?.session && packet?.result) {
+      appState.lastSession = packet.session;
+      appState.lastResult = packet.result;
+      renderXRayTab(packet.session, packet.result);
+    }
+  } catch (_) {}
 }
 
 async function init() {
   appState.challenge = await fetchChallenge();
+  renderAuditLog();
+  hydrateFromSyncedStorage();
 
-  initArena(document.getElementById('arenaCanvas'), buildArenaConfig(appState.challenge), {
-    onStateChange: ({ step }) => {
-      updateStepUI(step, Boolean(appState.runningBotLevel));
-    },
-    onPerturbation: () => {
-      const pill = document.getElementById('arenaPill');
-      pill.textContent = '⚡ Perturbație dinamică — măsurare reflex...';
-      pill.className = 'arena-pill notice';
-    },
-    onComplete: (p2Telemetry) => {
-      const p1Payload = adaptTelemetryForP1(p2Telemetry);
-      submitForVerification(p1Payload);
+  // Support `?view=xray` for live split-screen projector mode (synced with the Login window).
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('view') === 'xray') {
+    switchTab('xray');
+  }
+
+  // Listen for live updates from the Login window in real time.
+  if (syncChannel) {
+    syncChannel.onmessage = (ev) => {
+      const { session, result } = ev.data || {};
+      if (!session || !result) return;
+      appState.lastSession = session;
+      appState.lastResult = result;
+      renderXRayTab(session, result);
+      renderAuditLog();
+    };
+  }
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === LAST_SESSION_KEY) {
+      hydrateFromSyncedStorage();
+      renderAuditLog();
     }
   });
 
-  updateStepUI(1, false);
-  renderAuditLog();
+  // Compact Friendly-Captcha-style widget click opens the verification popup.
+  const fcWidget = document.getElementById('fcWidget');
+  const handleWidgetOpen = () => {
+    if (fcWidget.classList.contains('state-human')) return;
+    appState.runningBotLevel = null;
+    openVerifyModal({ freshChallenge: false });
+  };
+  fcWidget.addEventListener('click', handleWidgetOpen);
+  fcWidget.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      handleWidgetOpen();
+    }
+  });
 
+  // Simulated Login form submit (only enabled once PoHI token is issued).
+  document.getElementById('loginForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const token = document.getElementById('pohiHiddenToken').value;
+    if (!token) {
+      showToast('Please complete the human check first.');
+      return;
+    }
+    const email = document.getElementById('loginEmail').value || 'user';
+    const box = document.getElementById('loginSuccessBox');
+    box.innerHTML = `<strong>Signed in as ${email}</strong><br/>Ephemeral token attached: <code>${token.slice(0, 38)}...</code>`;
+    box.classList.add('visible');
+  });
+
+  // Modal controls
+  document.getElementById('btnCloseModal').addEventListener('click', closeVerifyModal);
+  document.getElementById('verifyModal').addEventListener('click', (e) => {
+    if (e.target.id === 'verifyModal') closeVerifyModal();
+  });
+
+  document.getElementById('btnReset').addEventListener('click', async () => {
+    document.getElementById('popupResultOverlay').className = 'popup-result-overlay';
+    appState.runningBotLevel = null;
+    if (needsFreshChallenge(false)) {
+      appState.challenge = await fetchChallenge();
+      resetArena(buildArenaConfig(appState.challenge));
+    } else {
+      resetArena();
+    }
+    updateStepUI(1, false);
+  });
+
+  document.getElementById('btnNewChallenge').addEventListener('click', async () => {
+    document.getElementById('popupResultOverlay').className = 'popup-result-overlay';
+    appState.runningBotLevel = null;
+    appState.challenge = await fetchChallenge();
+    resetArena(buildArenaConfig(appState.challenge));
+    updateStepUI(1, false);
+  });
+
+  // Demo bot simulator button (opens popup automatically and runs live attack).
+  document.getElementById('btnSimulateBot').addEventListener('click', () => {
+    const level = document.getElementById('botLevelSelect').value || 'gemini';
+    runBotSimulation(level);
+  });
+
+  // Top tabs
   document.querySelectorAll('.sp-tab').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  document.getElementById('btnOpenXrayFromVerdict').addEventListener('click', () => switchTab('xray'));
-  document.getElementById('btnRetryFromVerdict').addEventListener('click', async () => {
-    document.getElementById('verdictBanner').className = 'verdict-banner';
-    appState.runningBotLevel = null;
-    await ensureFreshChallenge(false);
-    updateStepUI(1, false);
-  });
-  document.getElementById('btnReset').addEventListener('click', async () => {
-    document.getElementById('verdictBanner').className = 'verdict-banner';
-    appState.runningBotLevel = null;
-    await ensureFreshChallenge(false);
-    updateStepUI(1, false);
-  });
-  document.getElementById('btnNewChallenge').addEventListener('click', startFreshChallenge);
-
-  document.getElementById('btnSimulateBot').addEventListener('click', () => {
-    const level = Number(document.getElementById('botLevelSelect').value) || 1;
-    runBotSimulation(level);
-  });
-
+  // X-Ray mode switcher
   document.querySelectorAll('[data-xray-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
       appState.xrayMode = btn.dataset.xrayMode;
@@ -686,12 +1049,12 @@ async function init() {
 
   document.getElementById('btnCopyJson').addEventListener('click', () => {
     navigator.clipboard?.writeText(document.getElementById('rawJsonOutput').textContent);
-    showToast('JSON copiat în clipboard.');
+    showToast('Copied telemetry JSON to clipboard.');
   });
 
   document.getElementById('btnExportJson').addEventListener('click', () => {
     if (!appState.lastSession) {
-      showToast('Nu există o sesiune completă de exportat.');
+      showToast('Run a check first before exporting.');
       return;
     }
     const blob = new Blob([JSON.stringify({ session: appState.lastSession, result: appState.lastResult }, null, 2)], { type: 'application/json' });
@@ -708,7 +1071,7 @@ async function init() {
     const badge = document.getElementById('hmacCheckBadge');
     const out = document.getElementById('tokenVerifyResult');
     if (!token) {
-      out.textContent = 'Introdu un token pohi_2080_... pentru verificare.';
+      out.textContent = 'Paste a pohi_2080_... token to check its signature.';
       return;
     }
     try {
@@ -719,12 +1082,12 @@ async function init() {
       });
       const data = await res.json();
       badge.className = 'sp-badge ' + (data.valid ? 'positive' : 'negative');
-      badge.textContent = data.valid ? 'SEMNĂTURĂ VALIDĂ' : 'RESPINS';
-      out.textContent = data.reason + (data.claims ? ` (scor: ${data.claims.score}, mod: ${data.claims.mode || 'ok'})` : '');
+      badge.textContent = data.valid ? 'VALID SIGNATURE' : 'REJECTED';
+      out.textContent = data.reason + (data.claims ? ` (score: ${data.claims.score}, sensor: ${data.claims.mode || 'ok'})` : '');
     } catch {
       badge.className = 'sp-badge notice';
       badge.textContent = 'OFFLINE';
-      out.textContent = 'Verificarea HMAC-SHA256 necesită conexiune la Cloudflare Edge (/api/verify-token).';
+      out.textContent = 'HMAC-SHA256 verification requires a live connection to Cloudflare Edge (/api/verify-token).';
     }
   });
 
@@ -732,20 +1095,6 @@ async function init() {
     localStorage.removeItem(AUDIT_STORAGE_KEY);
     renderAuditLog();
   });
-
-  window.Signum = {
-    verifyIntent: () => new Promise((resolve) => {
-      appState.lastResult = null;
-      switchTab('verify');
-      startFreshChallenge();
-      const poll = setInterval(() => {
-        if (appState.lastResult) {
-          clearInterval(poll);
-          resolve(appState.lastResult);
-        }
-      }, 250);
-    })
-  };
 }
 
 init();
