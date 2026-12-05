@@ -1,10 +1,11 @@
 // Adversarial AI bot generator compatible with P2's canvas-arena.js (playSyntheticStroke)
 // and P1's biometrics-engine.js (analyzeSession).
+// Perturbation triggers on an interior node (node index 2 = 3rd visited node).
 //
 // Levels:
-//  1 (Deterministic): straight segments, constant velocity, fixed 16.67ms clock, instant redirect
-//  2 (Stochastic): bell-curve speed + uniform white noise + 200ms artificial freeze on shift
-//  3 (Adversarial): asymmetric arcs with 2/3 power-law slowdown + ~195ms inertial overshoot
+//  1 (Deterministic): linear segments, constant speed, fixed 16.67ms clock, instant redirect
+//  2 (Stochastic): bell-curve speed + uniform Math.random() white noise + 200ms sleep freeze
+//  3 (Parametric Curve): smooth Bezier arc + bell speed profile, fixed timer, instant DOM redirect
 
 export function generateBotPass(level, nodes, passNum, pertPreview = null, tStart = 1000) {
   const lvl = Number(level) || 1;
@@ -12,11 +13,14 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
   let t = tStart;
 
   if (!nodes || nodes.length < 2) return points;
+  const pertNodeIdx = nodes.length >= 4 ? 2 : nodes.length - 1;
   points.push({ x: nodes[0].x, y: nodes[0].y, t, pressure: 0.5, pointerType: 'mouse' });
 
   for (let seg = 0; seg < nodes.length - 1; seg++) {
-    const isLastSeg = seg === nodes.length - 2;
-    const pA = nodes[seg];
+    const isPertTargetSeg = passNum === 2 && (seg + 1) === pertNodeIdx && Boolean(pertPreview);
+    const prevWasPerturbed = passNum === 2 && seg === pertNodeIdx && Boolean(pertPreview);
+
+    const pA = prevWasPerturbed ? pertPreview.to : nodes[seg];
     const pB = nodes[seg + 1];
     const segLen = Math.hypot(pB.x - pA.x, pB.y - pA.y) || 1;
     const ux = (pB.x - pA.x) / segLen;
@@ -24,28 +28,26 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
     const nx = -uy;
     const ny = ux;
 
-    const steps = lvl === 1 ? 22 : (lvl === 2 ? 26 : 30);
-    const arcAmp = (seg % 2 === 0 ? 1 : -1) * segLen * (0.09 + (passNum === 2 ? 0.012 : 0));
+    const steps = lvl === 1 ? 22 : (lvl === 2 ? 26 : 28);
+    const arcAmp = (seg % 2 === 0 ? 1 : -1) * segLen * 0.10;
     let reacted = false;
 
     for (let i = 1; i <= steps; i++) {
       const u = i / steps;
 
-      // In pass 2, react as soon as the cursor enters the perturbation trigger radius on the last node.
-      if (passNum === 2 && isLastSeg && pertPreview && !reacted) {
+      if (isPertTargetSeg && !reacted) {
         const probeX = pA.x + (pB.x - pA.x) * u;
         const probeY = pA.y + (pB.y - pA.y) * u;
-        if (Math.hypot(pB.x - probeX, pB.y - probeY) < pertPreview.triggerRadius - 2) {
+        if (Math.hypot(pB.x - probeX, pB.y - probeY) < pertPreview.triggerRadius - 4) {
           reacted = true;
-          // Push the exact trigger point so P2's arena fires the perturbation here.
           t += 16.67;
           const trigPt = { x: probeX, y: probeY, t, pressure: 0.5, pointerType: 'mouse' };
           points.push(trigPt);
 
           const target = pertPreview.to;
 
-          if (lvl === 1) {
-            // Instant DOM-aware redirect: immediate sharp lateral snap toward the new node coords.
+          if (lvl === 1 || lvl === 3) {
+            // Reads the updated node coordinates from the DOM and redirects immediately (< 5ms).
             const midX = trigPt.x + (target.x - pB.x) * 0.85 + (target.x - trigPt.x) * 0.25;
             const midY = trigPt.y + (target.y - pB.y) * 0.85 + (target.y - trigPt.y) * 0.25;
             for (let k = 1; k <= 4; k++) {
@@ -61,17 +63,18 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
             }
             for (let k = 1; k <= 8; k++) {
               const w = k / 8;
+              const s = lvl === 3 ? (0.5 - 0.5 * Math.cos(Math.PI * w)) : w;
               t += 16.67;
               points.push({
-                x: midX + (target.x - midX) * w,
-                y: midY + (target.y - midY) * w,
+                x: midX + (target.x - midX) * s,
+                y: midY + (target.y - midY) * s,
                 t,
                 pressure: 0.5,
                 pointerType: 'mouse'
               });
             }
-          } else if (lvl === 2) {
-            // Freeze in place for ~200ms (artificial sleep), then snap with pixel jitter.
+          } else {
+            // Level 2: artificial sleep(200ms) freeze before snapping with uniform white noise.
             for (let f = 0; f < 12; f++) {
               t += 16.67;
               points.push({ x: trigPt.x, y: trigPt.y, t, pressure: 0.5, pointerType: 'mouse' });
@@ -90,47 +93,6 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
                 pointerType: 'mouse'
               });
             }
-          } else {
-            // Adversarial level 3: drift ~195ms along the old heading (overshoot), then curve cleanly to target.
-            const overDist = Math.min(segLen * 0.2, (pertPreview.magnitude || 32) * 0.7);
-            const driftEnd = { x: trigPt.x + ux * overDist, y: trigPt.y + uy * overDist };
-            for (let k = 1; k <= 12; k++) {
-              const w = k / 12;
-              const easeOut = 1 - (1 - w) ** 2;
-              t += 13.5 + Math.random() * 5.5;
-              points.push({
-                x: trigPt.x + (driftEnd.x - trigPt.x) * easeOut + (Math.random() - 0.5) * 0.7,
-                y: trigPt.y + (driftEnd.y - trigPt.y) * easeOut + (Math.random() - 0.5) * 0.7,
-                t,
-                pressure: 0.5,
-                pointerType: 'mouse'
-              });
-            }
-            const rec = 14;
-            for (let k = 1; k <= rec; k++) {
-              const w = k / rec;
-              const s = w * w * (3 - 2 * w);
-              t += 12 + (1 - Math.sin(w * Math.PI)) * 10 + Math.random() * 4.5;
-              points.push({
-                x: driftEnd.x + (target.x - driftEnd.x) * s,
-                y: driftEnd.y + (target.y - driftEnd.y) * s,
-                t,
-                pressure: 0.5,
-                pointerType: 'mouse'
-              });
-            }
-          }
-
-          // Trailing dwell samples so P2's 250ms post-node capture finishes smoothly.
-          for (let d = 1; d <= 5; d++) {
-            t += lvl === 3 ? (16 + Math.random() * 8) : 16.67;
-            points.push({
-              x: target.x + (lvl === 3 ? (Math.random() - 0.5) * 1.2 : 0),
-              y: target.y + (lvl === 3 ? (Math.random() - 0.5) * 1.2 : 0),
-              t,
-              pressure: 0.5,
-              pointerType: 'mouse'
-            });
           }
           break;
         }
@@ -158,16 +120,13 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
           pointerType: 'mouse'
         });
       } else {
-        const ease = u < 0.5 ? 2 * u * u : 1 - ((-2 * u + 2) ** 2) / 2;
-        const asym = Math.sin(Math.PI * Math.pow(ease, 0.85));
-        const bx = pA.x + (pB.x - pA.x) * ease + nx * arcAmp * asym;
-        const by = pA.y + (pB.y - pA.y) * ease + ny * arcAmp * asym;
-        const drift = Math.sin(u * Math.PI * 3 + seg * 1.7 + passNum) * 1.5;
-        const slowdown = 1 + 0.85 * Math.pow(Math.cos(Math.PI * u), 2);
-        t += 11.5 * slowdown + Math.random() * 4.8;
+        // Level 3: symmetric parametric curve + smooth bell speed, fixed 16.67ms clock, zero tremor.
+        const ease = 0.5 - 0.5 * Math.cos(Math.PI * u);
+        const arc = Math.sin(Math.PI * ease) * arcAmp;
+        t += 16.67;
         points.push({
-          x: bx + nx * drift,
-          y: by + ny * drift,
+          x: pA.x + (pB.x - pA.x) * ease + nx * arc,
+          y: pA.y + (pB.y - pA.y) * ease + ny * arc,
           t,
           pressure: 0.5,
           pointerType: 'mouse'
@@ -176,13 +135,11 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
     }
   }
 
-  // Short trailing tail on pass 1 so P2's post-hit window completes cleanly.
-  if (passNum === 1) {
-    const last = nodes[nodes.length - 1];
-    for (let d = 1; d <= 4; d++) {
-      t += lvl === 3 ? (16 + Math.random() * 7) : 16.67;
-      points.push({ x: last.x, y: last.y, t, pressure: 0.5, pointerType: 'mouse' });
-    }
+  // Brief trailing tail so the arena closes the stroke cleanly.
+  const endNode = nodes[nodes.length - 1];
+  for (let d = 1; d <= 3; d++) {
+    t += 16.67;
+    points.push({ x: endNode.x, y: endNode.y, t, pressure: 0.5, pointerType: 'mouse' });
   }
 
   return points;

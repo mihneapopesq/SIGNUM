@@ -591,16 +591,18 @@ async function runBotSimulation(level) {
 
   const info = getNodes();
   const nodes = info.nodes;
-  const pertPreview = previewPerturbation(nodes.length - 1);
+  // Interior node (index 2 = 3rd visited node) shifts perpendicular to the approach from node 1.
+  const pertIdx = nodes.length >= 4 ? 2 : nodes.length - 1;
+  const pertPreview = previewPerturbation(pertIdx, nodes[pertIdx - 1]);
 
   const pass1Pts = generateBotPass(level, nodes, 1, null, 1000);
-  await playSyntheticStroke(pass1Pts, { speed: 1.15 });
+  await playSyntheticStroke(pass1Pts, { speed: 1.25 });
 
-  await new Promise((r) => setTimeout(r, 320));
+  await new Promise((r) => setTimeout(r, 260));
   updateStepUI(2, true);
 
   const pass2Pts = generateBotPass(level, nodes, 2, pertPreview, 2500);
-  await playSyntheticStroke(pass2Pts, { speed: 1.15 });
+  await playSyntheticStroke(pass2Pts, { speed: 1.25 });
 }
 
 async function init() {

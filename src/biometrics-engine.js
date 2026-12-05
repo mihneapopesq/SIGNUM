@@ -129,12 +129,14 @@ function evaluateFittsLaw(kin1, kin2, nodes) {
   const decelerationRatio = cruiseSpeed / Math.max(approachSpeed, 0.01);
 
   let score = 0;
-  if (decelerationRatio >= 1.35 && decelerationRatio <= 5.5) {
-    score = clamp(Math.round(65 + (decelerationRatio - 1.35) * 18), 65, 98);
-  } else if (decelerationRatio < 1.15) {
+  if (decelerationRatio >= 1.25 && decelerationRatio <= 6.0) {
+    score = clamp(Math.round(70 + (decelerationRatio - 1.25) * 16), 70, 98);
+  } else if (decelerationRatio >= 1.12 && decelerationRatio < 1.25) {
+    score = clamp(Math.round(58 + (decelerationRatio - 1.12) * 90), 58, 70);
+  } else if (decelerationRatio < 1.12) {
     score = 18;
   } else {
-    score = 55;
+    score = 65;
   }
 
   return {
@@ -234,7 +236,13 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
   }
 
   // 1. Detectăm înghețarea artificială (sleep() injectat de bot)
-  const freezeDuration = postPoints
+  // Verificăm DOAR înainte să atingă ținta nouă (ca oprirea naturală a omului pe nod să nu fie fals-pozitiv!)
+  const preArrivalPoints = [];
+  for (const s of postPoints) {
+    if (Math.hypot(s.x - shiftedNode.newX, s.y - shiftedNode.newY) < 34) break;
+    if (s.t - t0 <= 320) preArrivalPoints.push(s);
+  }
+  const freezeDuration = preArrivalPoints
     .filter(s => s.v < 0.012)
     .reduce((acc, s) => acc + s.dt, 0);
   if (freezeDuration > 130) {
@@ -314,14 +322,16 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
   }
 
   let score = 0;
-  if (reactionLatency < 70) {
-    score = 12; // Bot care citește coordonatele noi instantaneu
-  } else if (reactionLatency >= 80 && reactionLatency <= 650) {
+  if (reactionLatency < 55 && !hasOvershoot) {
+    score = 12; // Bot care citește coordonatele noi instantaneu fără inerție
+  } else if (reactionLatency < 55 && hasOvershoot) {
+    score = 22; // Pivot suspect sub 55ms
+  } else if (reactionLatency >= 55 && reactionLatency <= 700) {
     score = hasOvershoot ? 95 : 82;
-  } else if (reactionLatency > 650 && reactionLatency <= 950) {
-    score = 68;
+  } else if (reactionLatency > 700 && reactionLatency <= 1050) {
+    score = 72;
   } else {
-    score = 35;
+    score = 45;
   }
 
   return {
@@ -335,7 +345,8 @@ function evaluateInvarianceAndPolling(kin1, kin2) {
   const dts = [...kin1, ...kin2].map(s => s.dt).filter(dt => dt > 1 && dt < 80);
   const dtIqr = dts.length >= 4 ? quantile(dts, 0.75) - quantile(dts, 0.25) : 0;
 
-  const pollingScore = dtIqr < 1.2 ? 15 : clamp(Math.round(60 + dtIqr * 6), 60, 96);
+  // Allow 60Hz VSync trackpads (dtIQR ~0.4-1.2ms) while still blocking exact fixed-timer bots (dtIQR < 0.25ms)
+  const pollingScore = dtIqr < 0.25 ? 15 : (dtIqr < 1.0 ? 64 : clamp(Math.round(66 + dtIqr * 5.5), 66, 96));
 
   const v1 = mean(kin1.map(s => s.v));
   const v2 = mean(kin2.map(s => s.v));
@@ -344,10 +355,10 @@ function evaluateInvarianceAndPolling(kin1, kin2) {
   let consistencyScore = 85;
   if (speedRatio > 0.995) {
     consistencyScore = 25;
-  } else if (speedRatio >= 0.65) {
+  } else if (speedRatio >= 0.55) {
     consistencyScore = 90;
   } else {
-    consistencyScore = 65;
+    consistencyScore = 70;
   }
 
   const score = Math.round(pollingScore * 0.55 + consistencyScore * 0.45);

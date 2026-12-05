@@ -148,7 +148,7 @@ function setup(config) {
     Array.isArray(config.nodes) && config.nodes.length === 4
       ? config.nodes.map((n) => ({ x: n.x, y: n.y }))
       : generateNodes(A.seed);
-  A.pc = { minPx: 20, maxPx: 40, trigMinPx: 70, trigMaxPx: 110, ...(config.perturbationConfig || {}) };
+  A.pc = { minPx: 34, maxPx: 46, trigMinPx: 85, trigMaxPx: 115, ...(config.perturbationConfig || {}) };
   layout();
   resetSession();
 }
@@ -219,11 +219,12 @@ export function getNodes() {
 }
 
 /** Returneaza unde va sari nodul `i` si raza de declansare (folosit de simulatorul de bot). */
-export function previewPerturbation(i) {
+export function previewPerturbation(i, prevNode = null) {
   const from = A.nodes[i];
+  const approach = prevNode ? { x: from.x - prevNode.x, y: from.y - prevNode.y } : null;
   return {
     from: { ...from },
-    to: targetFor(from),
+    to: targetFor(from, approach),
     triggerRadius: A.plan.trig,
     magnitude: A.plan.mag,
     angle: A.plan.angle,
@@ -365,24 +366,37 @@ function begin(p) {
   return true;
 }
 
-// Calculeaza noua pozitie a nodului perturbat, pastrandu-l in interiorul canvas-ului
-function targetFor(from) {
+// Computes a snappy perpendicular shift for the perturbed interior node, staying inside canvas bounds.
+function targetFor(from, approachVec = null) {
   const { angle, mag } = A.plan;
-  const m = A.r * 1.5;
-  for (const a of [angle, angle + Math.PI]) {
+  const m = A.r * 1.8;
+  let candidates = [angle, angle + Math.PI];
+
+  // Prefer shifting perpendicular to the incoming cursor vector so the jump is unmistakable.
+  if (approachVec && Math.hypot(approachVec.x, approachVec.y) > 4) {
+    const baseAngle = Math.atan2(approachVec.y, approachVec.x);
+    const sign = angle > Math.PI ? 1 : -1;
+    candidates = [baseAngle + sign * (Math.PI / 2), baseAngle - sign * (Math.PI / 2)];
+  }
+
+  for (const a of candidates) {
     const to = { x: from.x + Math.cos(a) * mag, y: from.y + Math.sin(a) * mag };
     if (to.x >= m && to.x <= A.w - m && to.y >= m && to.y <= A.h - m) return to;
   }
+  const dirX = from.x > A.w / 2 ? -1 : 1;
+  const dirY = from.y > A.h / 2 ? -1 : 1;
   return {
-    x: clamp(from.x + Math.cos(angle) * mag, m, A.w - m),
-    y: clamp(from.y + Math.sin(angle) * mag, m, A.h - m),
+    x: clamp(from.x + dirX * mag * 0.75, m, A.w - m),
+    y: clamp(from.y + dirY * mag * 0.65, m, A.h - m),
   };
 }
 
-// Declanseaza mutarea ultimului nod si salveaza timestamp-ul exact al perturbatiei
+// Triggers instant interior-node perturbation and records exact timestamp.
 function fire(k, p) {
   const from = { ...A.nodesCur[k] };
-  const to = targetFor(from);
+  const refIdx = Math.max(0, A.points.length - 5);
+  const refPt = A.points[refIdx] || p;
+  const to = targetFor(from, { x: p.x - refPt.x, y: p.y - refPt.y });
   A.nodesCur[k] = to;
   A.pertTime = p.t;
   A.firedAtWall = performance.now();
@@ -396,34 +410,45 @@ function fire(k, p) {
     triggerRadius: A.plan.trig,
     cursorAtTrigger: { x: p.x, y: p.y },
   };
+  A.msg = 'Perturbatie! Urmareste nodul deplasat...';
   A.cb.onPerturbation?.(A.fired, p.t);
 }
 
 function move(p) {
   const prev = A.points[A.points.length - 1];
 
-  // FIX 1: ignora punctele duplicate sau cu timestamp intors (bug mobil la getCoalescedEvents)
+  // Ignore duplicate or out-of-order timestamps (mobile getCoalescedEvents quirk).
   if (p.t <= prev.t) return;
 
   A.points.push(p);
 
-  // 1) Perturbatia: in Pasul 2, cand mai ramane 1 nod si cursorul intra in raza de declansare
-  if (A.step === 2 && !A.fired && A.order.length === 3) {
-    const k = [0, 1, 2, 3].find((j) => !A.order.includes(j));
-    if (distSeg(prev, p, A.nodesCur[k]) < A.plan.trig) fire(k, p);
+  // 1) Interior-node perturbation: in Step 2, trigger as soon as user has visited 2 nodes
+  //    and approaches an unvisited interior node (the 3rd node, or 4th as fallback).
+  if (A.step === 2 && !A.fired && A.order.length >= 2) {
+    let bestK = -1;
+    let bestDist = Infinity;
+    for (let j = 0; j < 4; j++) {
+      if (A.order.includes(j)) continue;
+      const d = distSeg(prev, p, A.nodesCur[j]);
+      if (d < A.plan.trig && d > A.hit + 6 && d < bestDist) {
+        bestDist = d;
+        bestK = j;
+      }
+    }
+    if (bestK >= 0) fire(bestK, p);
   }
 
-  // 2) Detectia atingerii nodurilor pe segmentul [prev, p]
+  // 2) Segment-based node hit detection so fast sweeps never skip a node.
   for (let j = 0; j < 4; j++) {
     if (!A.order.includes(j) && distSeg(prev, p, A.nodesCur[j]) <= A.hit) A.order.push(j);
   }
 
-  // 3) Mai inregistreaza ~250ms dupa ultimul nod pentru a capta decelerarea/overshoot-ul
+  // 3) Finish promptly once all 4 nodes are visited (no sluggish hold delay).
   if (A.order.length === 4 && A.reachedAt == null) {
     A.reachedAt = p.t;
-    A.finishTimer = setTimeout(finishStroke, 600);
+    A.finishTimer = setTimeout(finishStroke, 90);
   }
-  if (A.reachedAt != null && p.t - A.reachedAt >= 250) finishStroke();
+  if (A.reachedAt != null && p.t - A.reachedAt >= 60) finishStroke();
 
   A.cb.onPoint?.(p, { state: getState() });
 }
@@ -511,9 +536,33 @@ function draw() {
 
   if (A.xray && A.step === 3) {
     drawXRay();
+  } else if (A.step === 3) {
+    // Result overlay matching mentor-reviewed prototype: Pass 1 (cyan), Pass 2 (magenta) + AI Shadow.
+    c.save();
+    c.setLineDash([6, 6]);
+    polyline(A.orders[1].map((j) => A.nodes[j]), 'rgba(148,163,184,0.42)', 1.6);
+    c.restore();
+    polyline(A.passes[1], 'rgba(34,211,238,0.75)', 2.5);
+    polyline(A.passes[2], 'rgba(255,45,149,0.88)', 2.8);
   } else {
-    if (A.step >= 2) drawHeat(A.passes[1], A.step === 3 ? 0.35 : 0.2);
-    drawHeat(A.active ? A.points : A.step === 3 ? A.passes[2] : [], 1);
+    if (A.step >= 2) drawHeat(A.passes[1], 0.2);
+    drawHeat(A.active ? A.points : [], 1);
+  }
+  // Draw ghost ring & displacement vector when perturbation fires
+  if (A.fired && A.step >= 2) {
+    c.save();
+    c.setLineDash([4, 4]);
+    c.strokeStyle = 'rgba(255,163,26,0.75)';
+    c.lineWidth = 1.6;
+    c.beginPath();
+    c.arc(A.fired.from.x, A.fired.from.y, A.r * 0.85, 0, TAU);
+    c.stroke();
+    c.setLineDash([]);
+    c.beginPath();
+    c.moveTo(A.fired.from.x, A.fired.from.y);
+    c.lineTo(A.fired.to.x, A.fired.to.y);
+    c.stroke();
+    c.restore();
   }
   drawNodes();
   drawHud();
