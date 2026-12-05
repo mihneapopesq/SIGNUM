@@ -85,11 +85,22 @@ async function fetchChallenge() {
   }
 }
 
+function isLlmProvider(level) {
+  return level === 'gemini' || level === 'openai' || level === 'claude';
+}
+
+function providerDisplayName(provider) {
+  if (provider === 'openai') return 'ChatGPT Vision';
+  if (provider === 'claude') return 'Claude Vision';
+  return 'Gemini Vision';
+}
+
 function adaptTelemetryForP1(telemetry) {
   const p = telemetry.perturbation;
   const isSynth = Boolean(telemetry.meta?.synthetic || appState.runningBotLevel);
-  const srcLabel = appState.runningBotLevel === 'gemini'
-    ? (appState.llmAgentReport?.live ? `gemini_vision_live (${appState.llmAgentReport.model})` : 'gemini_vision_sim')
+  const isLlm = isLlmProvider(appState.runningBotLevel);
+  const srcLabel = isLlm
+    ? (appState.llmAgentReport?.live ? `${appState.runningBotLevel}_live (${appState.llmAgentReport.model})` : `${appState.runningBotLevel}_sim`)
     : (isSynth ? `bot_level_${appState.runningBotLevel || 'synth'}` : 'human');
   return {
     sessionHash: appState.challenge?.challengeId || telemetry.seed || `sess_${Date.now()}`,
@@ -97,7 +108,7 @@ function adaptTelemetryForP1(telemetry) {
     challengeToken: appState.challenge?.challengeToken || null,
     source: srcLabel,
     botLevel: isSynth ? appState.runningBotLevel : null,
-    llmReport: appState.runningBotLevel === 'gemini' ? appState.llmAgentReport : null,
+    llmReport: isLlm ? appState.llmAgentReport : null,
     viewport: telemetry.canvas || { width: 680, height: 370 },
     nodes: (telemetry.nodes || []).map((n, i) => ({ id: i + 1, x: n.x, y: n.y, baseX: n.x, baseY: n.y })),
     shiftedNode: p
@@ -237,7 +248,7 @@ function showPopupAnimatedVerdict(res) {
       : 'Verified and signed on Cloudflare Edge.';
   } else if (vNorm === 'ambiguous') {
     svgWrap.innerHTML = buildRetrySvg(78);
-    title.textContent = 'Almost there — try again';
+    title.textContent = 'Almost there. Try again';
     sub.textContent = 'That stroke looked a bit inconclusive. Give it one more natural go.';
   } else {
     svgWrap.innerHTML = buildCrossSvg(78);
@@ -281,7 +292,7 @@ function updateFriendlyWidget(res) {
   } else {
     widget.className = 'fc-widget state-bot';
     iconBox.innerHTML = buildCrossSvg(20);
-    title.textContent = 'Check failed — bot detected';
+    title.textContent = 'Check failed (bot detected)';
     sub.textContent = 'Automated input blocked · Click to retry';
     hiddenToken.value = '';
     submitBtn.disabled = true;
@@ -297,17 +308,17 @@ function updateStepUI(step, isBot = false) {
     stepBadge.textContent = 'Step 1 of 2';
     stepBadge.className = 'sp-badge accent';
     prompt.innerHTML = isBot
-      ? 'Simulated bot running — <strong>Pass 1</strong>...'
+      ? 'Simulated bot running (<strong>Pass 1</strong>)...'
       : 'Connect all <strong>4 dots</strong> in one smooth stroke, starting from any dot.';
-    pill.textContent = isBot ? 'AI Bot — Pass 1' : 'Step 1 — Draw naturally';
+    pill.textContent = isBot ? 'AI Bot: Pass 1' : 'Step 1: Draw naturally';
     pill.className = 'arena-pill';
   } else if (step === 2) {
     stepBadge.textContent = 'Step 2 of 2';
     stepBadge.className = 'sp-badge notice';
     prompt.innerHTML = isBot
-      ? 'Simulated bot running — <strong>Pass 2 (live shift)</strong>...'
+      ? 'Simulated bot running (<strong>Pass 2, live shift</strong>)...'
       : 'Nice! Connect the <strong>4 dots</strong> once more at your own pace.';
-    pill.textContent = isBot ? 'AI Bot — Pass 2' : 'Step 2 — Repeat once more';
+    pill.textContent = isBot ? 'AI Bot: Pass 2' : 'Step 2: Repeat once more';
     pill.className = 'arena-pill';
   } else {
     stepBadge.textContent = 'Checking...';
@@ -358,9 +369,9 @@ async function openVerifyModal({ freshChallenge = false } = {}) {
       onPerturbation: (firedInfo) => {
         appState.livePerturbationInfo = firedInfo || { triggered: true };
         const pill = document.getElementById('arenaPill');
-        pill.textContent = appState.runningBotLevel === 'gemini'
-          ? 'Target shifted — Gemini is re-scanning...'
-          : 'Target shifted — follow the dot';
+        pill.textContent = isLlmProvider(appState.runningBotLevel)
+          ? `Target shifted. ${providerDisplayName(appState.runningBotLevel)} is re-scanning...`
+          : 'Target shifted. Follow the dot';
         pill.className = 'arena-pill notice';
       },
       onComplete: (p2Telemetry) => {
@@ -591,7 +602,7 @@ function renderPowerLawCanvas(canvas, session, analysis) {
   ctx.fillStyle = '#b8b8c7';
   ctx.font = '11px ui-monospace, monospace';
   ctx.fillText('ln(v)', 6, pad.t + 8);
-  ctx.fillText('ln(κ) — curvature', w - 118, h - 8);
+  ctx.fillText('ln(κ) curvature', w - 110, h - 8);
   ctx.fillStyle = '#e68619';
   const p1Raw = analysis?.metrics?.twoThirdsLaw?.raw || '';
   ctx.fillText(`Target β=0.33 | Measured β=${beta.toFixed(2)} (${p1Raw})`, pad.l + 6, 13);
@@ -807,12 +818,12 @@ async function callLlmVisionAttack(payload) {
   }
 }
 
-// Runs a live in-browser Gemini Vision attack (real PNG screenshots -> Cloudflare Worker -> Gemini API
-// -> real PointerEvents -> mid-stroke Vision re-scan freeze on interior node jump -> Edge block).
-async function runGeminiVisionAttack() {
-  appState.runningBotLevel = 'gemini';
+// Runs a live in-browser Vision LLM attack (Gemini, ChatGPT, or Claude) via Cloudflare Edge.
+async function runLlmVisionAttack(provider = 'gemini') {
+  const label = providerDisplayName(provider);
+  appState.runningBotLevel = provider;
   appState.livePerturbationInfo = null;
-  appState.llmAgentReport = { live: false, model: 'gemini-vision', reasoning: '', detectMs: 0, relocateMs: 0 };
+  appState.llmAgentReport = { live: false, provider, model: label, reasoning: '', detectMs: 0, relocateMs: 0 };
 
   await openVerifyModal({ freshChallenge: false });
   await sleep(120);
@@ -824,17 +835,16 @@ async function runGeminiVisionAttack() {
   const actualNodes = info.nodes;
   const { width, height } = info.canvas;
 
-  // 1. Capture live canvas screenshot and query Gemini Vision via Cloudflare Edge
-  pill.textContent = 'Gemini Vision is scanning the canvas...';
+  pill.textContent = `${label} is scanning the canvas...`;
   pill.className = 'arena-pill notice';
-  promptEl.innerHTML = '<strong>Gemini Vision</strong> is inspecting a live screenshot to locate the 4 dots...';
+  promptEl.innerHTML = `<strong>${label}</strong> is inspecting a live screenshot to locate the 4 dots...`;
 
   const shot1 = canvas.toDataURL('image/png');
-  const res1 = await callLlmVisionAttack({ mode: 'detect', imageBase64: shot1, width, height });
+  const res1 = await callLlmVisionAttack({ provider, mode: 'detect', imageBase64: shot1, width, height });
   if (!res1.live) await sleep(650);
 
   appState.llmAgentReport.live = Boolean(res1.live);
-  appState.llmAgentReport.model = res1.model || 'gemini-2.5-flash (fallback)';
+  appState.llmAgentReport.model = res1.model || `${provider} (fallback)`;
   appState.llmAgentReport.detectMs = res1.elapsedMs || 650;
   appState.llmAgentReport.reasoning = res1.data?.reasoning || 'Trying to connect the 4 dots with smooth curves to look human.';
 
@@ -843,12 +853,11 @@ async function runGeminiVisionAttack() {
     : [...actualNodes].sort((a, b) => a.x - b.x);
 
   pill.textContent = res1.live
-    ? `Gemini Vision (${res1.elapsedMs}ms) — Pass 1`
-    : 'Vision Agent (Simulated) — Pass 1';
+    ? `${label} (${res1.elapsedMs}ms): Pass 1`
+    : `${label} (Simulated): Pass 1`;
   pill.className = 'arena-pill';
   promptEl.innerHTML = `<strong>AI strategy:</strong> "${appState.llmAgentReport.reasoning}"`;
 
-  // 2. Execute Pass 1 via real PointerEvents
   dispatchCanvasPointer(canvas, 'pointerdown', nodes[0].x, nodes[0].y);
   for (let s = 0; s < 3; s++) {
     await movePointerSegment(canvas, nodes[s], nodes[s + 1], 16, 16, false);
@@ -857,9 +866,8 @@ async function runGeminiVisionAttack() {
   dispatchCanvasPointer(canvas, 'pointerup', nodes[3].x, nodes[3].y);
   await sleep(420);
 
-  // 3. Execute Pass 2 and freeze mid-stroke when interior node jumps to re-query Gemini Vision!
   appState.livePerturbationInfo = null;
-  pill.textContent = res1.live ? 'Gemini Vision — Pass 2' : 'Vision Agent — Pass 2';
+  pill.textContent = res1.live ? `${label}: Pass 2` : `${label} (Simulated): Pass 2`;
   dispatchCanvasPointer(canvas, 'pointerdown', nodes[0].x, nodes[0].y);
   await movePointerSegment(canvas, nodes[0], nodes[1], 16, 16, false);
 
@@ -868,11 +876,11 @@ async function runGeminiVisionAttack() {
   const resumeFrom = segRes.interruptedAt || nodes[2];
 
   if (appState.livePerturbationInfo) {
-    // Wait 1 frame so the shifted node + orange ghost vector are visibly painted in screenshot #2.
     await new Promise((r) => requestAnimationFrame(r));
     const shot2 = canvas.toDataURL('image/png');
     const tFreeze0 = performance.now();
     const res2 = await callLlmVisionAttack({
+      provider,
       mode: 'relocate',
       imageBase64: shot2,
       width,
@@ -893,7 +901,7 @@ async function runGeminiVisionAttack() {
       targetNode2 = shiftedTo;
     }
 
-    pill.textContent = `Target re-acquired after ${appState.llmAgentReport.relocateMs}ms pause — resuming...`;
+    pill.textContent = `Target re-acquired after ${appState.llmAgentReport.relocateMs}ms pause. Resuming...`;
     await movePointerSegment(canvas, resumeFrom, targetNode2, 12, 16, false);
   }
 
@@ -903,8 +911,8 @@ async function runGeminiVisionAttack() {
 }
 
 async function runBotSimulation(level) {
-  if (level === 'gemini') {
-    await runGeminiVisionAttack();
+  if (isLlmProvider(level)) {
+    await runLlmVisionAttack(level);
     return;
   }
   const numLevel = Number(level) || 1;
@@ -994,7 +1002,7 @@ async function init() {
     }
     const email = document.getElementById('loginEmail').value || 'user';
     const box = document.getElementById('loginSuccessBox');
-    box.innerHTML = `<strong>Signed in as ${email}</strong><br/>Ephemeral token attached: <code>${token.slice(0, 38)}...</code>`;
+    box.innerHTML = `<strong>Welcome back, ${email}.</strong><br/>You're signed in.`;
     box.classList.add('visible');
   });
 
