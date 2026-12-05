@@ -130,9 +130,7 @@ function evaluateFittsLaw(kin1, kin2, nodes) {
 
   for (const s of all) {
     const minDistToNode = Math.min(...nodes.map(n => Math.hypot(s.x - n.x, s.y - n.y)));
-    if (minDistToNode < 28) {
-      nearNodeSpeeds.push(s.v);
-    }
+    if (minDistToNode < 28) nearNodeSpeeds.push(s.v);
   }
 
   const approachSpeed = nearNodeSpeeds.length > 0 ? mean(nearNodeSpeeds) : cruiseSpeed;
@@ -149,10 +147,51 @@ function evaluateFittsLaw(kin1, kin2, nodes) {
     score = 65;
   }
 
+  // Asimetria vitezei pe segmente (anti-clopot simetric cosinus)
+  const segPeaks = [];
+  if (nodes.length >= 2 && kin1.length >= 10) {
+    const nodeIdx = [];
+    let searchFrom = 0;
+    for (const n of nodes) {
+      let bestI = searchFrom, bestD = Infinity;
+      for (let i = searchFrom; i < kin1.length; i++) {
+        const d = Math.hypot(kin1[i].x - n.x, kin1[i].y - n.y);
+        if (d < bestD) { bestD = d; bestI = i; }
+      }
+      nodeIdx.push(bestI);
+      searchFrom = bestI;
+    }
+
+    for (let s = 0; s < nodeIdx.length - 1; s++) {
+      const a = nodeIdx[s], b = nodeIdx[s + 1];
+      if (b - a < 5) continue;
+      const dur = kin1[b].t - kin1[a].t;
+      if (dur <= 20) continue;
+      let peakI = a;
+      for (let i = a + 1; i <= b; i++) {
+        if (kin1[i].v > kin1[peakI].v) peakI = i;
+      }
+      segPeaks.push((kin1[peakI].t - kin1[a].t) / dur);
+    }
+  }
+
+  let symBell = false;
+  let peakInfo = "";
+  if (segPeaks.length >= 2) {
+    const avgPeak = mean(segPeaks);
+    const peakStd = stdDev(segPeaks);
+    peakInfo = ` | peak:${Math.round(avgPeak * 100)}%`;
+    // Clopot sintetic perfect simetric (vârf fix la ~50% pe toate segmentele)
+    if (Math.abs(avgPeak - 0.5) < 0.04 && peakStd < 0.04) {
+      symBell = true;
+      score = Math.min(score, 38);
+    }
+  }
+
   return {
     score,
     passed: score >= 60,
-    raw: `decelRatio: ${decelerationRatio.toFixed(2)}x`
+    raw: `decelRatio: ${decelerationRatio.toFixed(2)}x${peakInfo}${symBell ? " (sym!)" : ""}`
   };
 }
 
@@ -326,7 +365,7 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
   return {
     score,
     passed: score >= 60,
-    raw: `${Math.round(reactionLatency)}ms | overshoot:${hasOvershoot ? "da" : "nu"}`
+    raw: `${Math.round(reactionLatency)}ms | overshoot:${hasOvershoot ? "yes" : "no"}`
   };
 }
 
