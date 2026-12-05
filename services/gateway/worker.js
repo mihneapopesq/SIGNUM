@@ -246,7 +246,14 @@ Return strict JSON with the new cyan node center in pixels: { "x": number, "y": 
 
     // Fișiere statice DOAR din ./public
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      if (url.pathname === '/signum-widget.js') {
+        const headers = new Headers(assetRes.headers);
+        headers.set('Access-Control-Allow-Origin', '*');
+        headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
+        return new Response(assetRes.body, { status: assetRes.status, statusText: assetRes.statusText, headers });
+      }
+      return assetRes;
     }
     return new Response('Not found', { status: 404 });
   }

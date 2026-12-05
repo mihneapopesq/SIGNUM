@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Third-Party Site — SIGNUM Drop-in Embed Demo</title>
+  <style>
+    /* Intentionally completely different light-mode host styles to prove Shadow DOM isolation */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #f1f5f9;
+      color: #0f172a;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .host-card {
+      width: 100%;
+      max-width: 440px;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 28px;
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .tag {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #2563eb;
+      background: #eff6ff;
+      padding: 4px 10px;
+      border-radius: 999px;
+      align-self: flex-start;
+    }
+    h1 { font-size: 20px; font-weight: 700; }
+    p { font-size: 13px; color: #475569; line-height: 1.45; }
+    label { display: block; font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 5px; }
+    input[type="email"] {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 8px;
+      font-size: 14px;
+    }
+    button[type="submit"] {
+      width: 100%;
+      padding: 11px 16px;
+      border: none;
+      border-radius: 10px;
+      background: #2563eb;
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button[type="submit"]:disabled { background: #94a3b8; cursor: not-allowed; }
+    .out {
+      display: none;
+      font-size: 12px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 12px;
+      word-break: break-all;
+      line-height: 1.5;
+    }
+    .out.visible { display: block; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: #0f766e;
+    }
+  </style>
+  <!-- 1. Drop-in script (works cross-origin too) -->
+  <script type="module" src="./signum-widget.js"></script>
+</head>
+<body>
+  <form class="host-card" id="signupForm">
+    <span class="tag">External Host App Demo</span>
+    <div>
+      <h1>Create account</h1>
+      <p>This page has zero SIGNUM CSS or JS dependencies — only <code>&lt;signum-verify&gt;</code>.</p>
+    </div>
+
+    <div>
+      <label for="email">Work email</label>
+      <input id="email" name="email" type="email" value="dev@acme-corp.com" required />
+    </div>
+
+    <!-- 2. Drop-in Web Component (Shadow DOM encapsulated, native FormData integration) -->
+    <signum-verify id="captcha" theme="light" name="signum-pohi-token"></signum-verify>
+
+    <button type="submit" id="submitBtn" disabled>Submit form</button>
+    <div class="out" id="outputBox"></div>
+  </form>
+
+  <script>
+    const captcha = document.getElementById('captcha');
+    const submitBtn = document.getElementById('submitBtn');
+    const outputBox = document.getElementById('outputBox');
+
+    captcha.addEventListener('signum:verified', () => {
+      submitBtn.disabled = false;
+    });
+
+    captcha.addEventListener('signum:reset', () => {
+      submitBtn.disabled = true;
+    });
+
+    document.getElementById('signupForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const formData = new FormData(ev.currentTarget);
+      const token = formData.get('signum-pohi-token');
+      const email = formData.get('email');
+
+      // Simulate backend verification of the attached token
+      const res = await fetch('/api/verify-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token })
+      });
+      const check = await res.json();
+
+      outputBox.classList.add('visible');
+      outputBox.innerHTML = `
+        <strong>FormData submitted for ${email}</strong><br/>
+        Token: <code>${String(token || '').slice(0, 42)}...</code><br/>
+        Backend <code>/api/verify-token</code>: <strong>${check.valid ? 'VALID ✓' : 'INVALID ✕'}</strong> (${check.reason})
+      `;
+    });
+  </script>
+</body>
+</html>

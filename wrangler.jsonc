@@ -9,7 +9,7 @@
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*", "/signum-widget.js"]
   },
   "services": [
     { "binding": "CHALLENGE_SVC", "service": "signum-challenge-svc" },
