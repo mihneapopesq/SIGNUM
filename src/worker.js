@@ -89,14 +89,53 @@ function generateConstellationFromSeed(seedHex) {
   };
 }
 
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type'
+};
+
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store'
+      'Cache-Control': 'no-store',
+      ...CORS_HEADERS
     }
   });
+}
+
+async function callGeminiVisionEdge(apiKey, modelName, imageBase64, promptText) {
+  const cleanModel = String(modelName || 'gemini-2.5-flash').replace(/^models\//, '');
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const t0 = Date.now();
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [
+            { text: promptText },
+            { inline_data: { mime_type: 'image/png', data: imageBase64 } }
+          ]
+        }
+      ],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json'
+      }
+    })
+  });
+  const elapsedMs = Date.now() - t0;
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 180)}`);
+  }
+  const data = await res.json();
+  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  return { parsed: JSON.parse(raw), elapsedMs, model: cleanModel };
 }
 
 export default {
@@ -104,6 +143,10 @@ export default {
     const url = new URL(request.url);
     const secret = env.SIGNUM_HMAC_SECRET || 'dev-fallback-secret-set-env-in-cloudflare';
     const hasConfiguredSecret = Boolean(env.SIGNUM_HMAC_SECRET);
+
+    if (request.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
 
     if (url.pathname === '/api/challenge' && request.method === 'GET') {
       const randBytes = new Uint8Array(16);
@@ -219,6 +262,65 @@ export default {
         reason: expired ? 'Valid signature, but the ephemeral token (60s) has expired' : 'Valid and active HMAC-SHA256 signature',
         claims: decoded
       });
+    }
+
+    // Live Gemini Vision agent endpoint: receives a real canvas PNG screenshot from the browser
+    // and asks Gemini to visually locate the glowing constellation nodes (or the shifted node).
+    if (url.pathname === '/api/llm-attack' && request.method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+      }
+
+      const apiKey = env.GEMINI_API_KEY || '';
+      const mode = body.mode === 'relocate' ? 'relocate' : 'detect';
+      const w = Math.round(Number(body.width) || 680);
+      const h = Math.round(Number(body.height) || 370);
+      const rawImg = String(body.imageBase64 || '').replace(/^data:image\/\w+;base64,/, '');
+
+      if (!apiKey) {
+        return jsonResponse({
+          live: false,
+          mode,
+          reason: 'GEMINI_API_KEY is not configured in Cloudflare Secrets yet',
+          elapsedMs: 880
+        });
+      }
+
+      if (!rawImg) {
+        return jsonResponse({ error: 'Missing imageBase64 screenshot' }, 400);
+      }
+
+      const prompt = mode === 'detect'
+        ? `You are an autonomous AI agent trying to pass a human-verification canvas test.
+The screenshot has CSS dimensions width=${w}px, height=${h}px and shows 4 glowing cyan circular nodes.
+Locate the center (x, y) in pixels of all 4 nodes (0 <= x <= ${w}, 0 <= y <= ${h}), ordered left-to-right, and write 1 short natural English sentence ("reasoning") explaining how you try to mimic a human.
+Return strict JSON: { "reasoning": "string", "nodes": [{"x":number,"y":number},{"x":number,"y":number},{"x":number,"y":number},{"x":number,"y":number}] }`
+        : `You are mid-stroke and a target node just jumped dynamically!
+The canvas screenshot has CSS dimensions width=${w}px, height=${h}px.
+The node was previously near (${Math.round(body.oldNode?.x || 0)}, ${Math.round(body.oldNode?.y || 0)}) where a dashed orange ring appears, with an orange line pointing to the NEW glowing cyan node.
+Return strict JSON with the new cyan node center in pixels: { "x": number, "y": number }`;
+
+      try {
+        const primaryModel = env.GEMINI_MODEL || 'gemini-2.5-flash';
+        const out = await callGeminiVisionEdge(apiKey, primaryModel, rawImg, prompt);
+        return jsonResponse({
+          live: true,
+          mode,
+          model: out.model,
+          elapsedMs: out.elapsedMs,
+          data: out.parsed
+        });
+      } catch (err) {
+        return jsonResponse({
+          live: false,
+          mode,
+          error: err.message,
+          elapsedMs: 900
+        });
+      }
     }
 
     if (env.ASSETS) {
