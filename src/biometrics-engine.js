@@ -27,7 +27,7 @@ export function analyzeSession(payload) {
     ? { fitts: 0.16, twoThirds: 0.16, jerk: 0.15, pressure: 0.15, reflex: 0.24, invariance: 0.14 }
     : { fitts: 0.20, twoThirds: 0.20, jerk: 0.18, pressure: 0.00, reflex: 0.26, invariance: 0.16 };
 
-  const overallScore = Math.round(
+  let overallScore = Math.round(
     fitts.score * weights.fitts +
     twoThirds.score * weights.twoThirds +
     jerk.score * weights.jerk +
@@ -35,6 +35,13 @@ export function analyzeSession(payload) {
     reflex.score * weights.reflex +
     invariance.score * weights.invariance
   );
+
+  // Penalizare compusă pentru boți parametrici cu traseu prea neted și timp prea regulat
+  const dtsAll = [...kin1, ...kin2].map(s => s.dt).filter(dt => dt > 1 && dt < 80);
+  const dtIqrAll = dtsAll.length >= 4 ? quantile(dtsAll, 0.75) - quantile(dtsAll, 0.25) : 0;
+  if (jerk.score <= 35 && dtIqrAll < 0.5) {
+    overallScore = Math.max(0, overallScore - 16);
+  }
 
   // Praguri de decizie (include zona tampon RETRY pentru cazuri ambigue)
   let verdict = "BOT";
@@ -87,7 +94,7 @@ function extractKinematics(points) {
     const s1 = samples[i];
     s1.a = (s1.v - s0.v) / s1.dt;
 
-    // Curbura Menger pe fereastra (i-2, i, i+2) — rezista la cuantizarea în pixeli
+    // Curbura Menger pe fereastra (i-2, i, i+2) — rezistă la cuantizarea în pixeli
     if (i >= 2 && i < samples.length - 2) {
       const a = samples[i - 2], b = samples[i], c = samples[i + 2];
       const ab = Math.hypot(b.x - a.x, b.y - a.y);
@@ -184,6 +191,9 @@ function evaluateJerkAndTremor(kin1, kin2) {
     score = 20;
   } else if (flipRate > 0.82 && cv > 1.8) {
     score = 28;
+  } else if (flipRate < 0.28) {
+    // Traseu prea neted / parametric fără micro-schimbări naturale de jerk
+    score = 32;
   } else if (cv > 4.2) {
     score = 45;
   } else {
@@ -307,16 +317,23 @@ function evaluateInvarianceAndPolling(kin1, kin2) {
   const dts = [...kin1, ...kin2].map(s => s.dt).filter(dt => dt > 1 && dt < 80);
   const dtIqr = dts.length >= 4 ? quantile(dts, 0.75) - quantile(dts, 0.25) : 0;
 
-  // Allow 60Hz VSync trackpads (dtIQR ~0.4-1.2ms) while still blocking exact fixed-timer bots (dtIQR < 0.25ms)
-  const pollingScore = dtIqr < 0.25 ? 15 : (dtIqr < 1.0 ? 64 : clamp(Math.round(66 + dtIqr * 5.5), 66, 96));
+  const pollingScore = dtIqr < 0.25 ? 0 : (dtIqr < 1.0 ? 64 : clamp(Math.round(66 + dtIqr * 5.5), 66, 96));
 
   const v1 = mean(kin1.map(s => s.v));
   const v2 = mean(kin2.map(s => s.v));
   const speedRatio = Math.min(v1, v2) / Math.max(v1, v2, 0.001);
 
+  // Distanța geometrică medie între Pas 1 și Pas 2 (pe sufixul comun de puncte)
+  const n = Math.min(kin1.length, kin2.length);
+  let pathDiffSum = 0;
+  for (let i = 0; i < n; i++) {
+    pathDiffSum += Math.hypot(kin1[i].x - kin2[i].x, kin1[i].y - kin2[i].y);
+  }
+  const meanPathDiff = n > 0 ? pathDiffSum / n : 0;
+
   let consistencyScore = 85;
-  if (speedRatio > 0.995) {
-    consistencyScore = 25;
+  if (speedRatio > 0.995 || (speedRatio > 0.96 && meanPathDiff < 4.5)) {
+    consistencyScore = 22; // Clonare prea fidelă între treceri
   } else if (speedRatio >= 0.55) {
     consistencyScore = 90;
   } else {
@@ -327,7 +344,7 @@ function evaluateInvarianceAndPolling(kin1, kin2) {
   return {
     score,
     passed: score >= 60,
-    raw: `dtIQR:${dtIqr.toFixed(1)}ms | sim:${Math.round(speedRatio * 100)}%`
+    raw: `dtIQR:${dtIqr.toFixed(1)}ms | sim:${Math.round(speedRatio * 100)}% | diff:${meanPathDiff.toFixed(1)}px`
   };
 }
 
