@@ -2,8 +2,10 @@
 .github
 .gitignore
 .assetsignore
+.env
 .dev.vars
 .wrangler
+scripts
 wrangler.jsonc
 README.md
 CONTRACT.md

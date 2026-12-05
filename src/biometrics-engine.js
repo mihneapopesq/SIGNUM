@@ -245,15 +245,17 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
   const postPoints = kin2.filter(s => s.t >= t0);
   if (postPoints.length < 4) return { score: 25, passed: false, raw: "too fast" };
 
-  // 1. Înghețare artificială (sleep) doar înainte de atingerea noii ținte
+  // 1. Înghețare artificială (sleep sau pauză inferență Vision LLM) doar înainte de atingerea noii ținte
   const preArrivalPoints = [];
   for (const s of postPoints) {
     if (Math.hypot(s.x - shiftedNode.newX, s.y - shiftedNode.newY) < 34) break;
-    if (s.t - t0 <= 320) preArrivalPoints.push(s);
+    if (s.t - t0 <= 2500) preArrivalPoints.push(s);
   }
-  const freezeDuration = preArrivalPoints.filter(s => s.v < 0.012).reduce((acc, s) => acc + s.dt, 0);
-  if (freezeDuration > 160) {
-    return { score: 22, passed: false, raw: `artificial freeze (${Math.round(freezeDuration)}ms)` };
+  const freezeDuration = preArrivalPoints.filter(s => s.v < 0.035).reduce((acc, s) => acc + s.dt, 0);
+  const maxInferenceGap = preArrivalPoints.reduce((mx, s) => Math.max(mx, s.dt), 0);
+  if (freezeDuration > 160 || maxInferenceGap > 280) {
+    const ms = Math.round(Math.max(freezeDuration, maxInferenceGap));
+    return { score: 22, passed: false, raw: `artificial freeze (${ms}ms)` };
   }
 
   // 2. Verificare atingere țintă nouă

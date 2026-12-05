@@ -4,5 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "node test-biometrics.js"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.2"
   }
 }
