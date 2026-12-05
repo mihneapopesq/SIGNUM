@@ -295,7 +295,17 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
     }
   }
 
-  if (reactionLatency === null) return { score: 25, passed: false, raw: "no reaction detected" };
+  // Fallback pentru salt pe direcția în care degetul/cursorul mergea deja
+  if (reactionLatency === null) {
+    const hitPt = postPoints.find(s => Math.hypot(s.x - shiftedNode.newX, s.y - shiftedNode.newY) < 45);
+    const hitTime = hitPt ? hitPt.t - t0 : 0;
+    const score = hitTime >= 80 ? 82 : 45;
+    return {
+      score,
+      passed: score >= 60,
+      raw: `${Math.round(hitTime)}ms (inline shift)`
+    };
+  }
 
   // 4. Overshoot (inerție spre vechea poziție în primele 140ms)
   const earlySamples = postPoints.filter(s => s.t - t0 <= 140);
@@ -324,8 +334,6 @@ function evaluateInvarianceAndPolling(kin1, kin2, shiftedNode) {
   const dts = [...kin1, ...kin2].map(s => s.dt).filter(dt => dt > 1 && dt < 80);
   const dtIqr = dts.length >= 4 ? quantile(dts, 0.75) - quantile(dts, 0.25) : 0;
 
-  const pollingScore = dtIqr < 0.25 ? 0 : (dtIqr < 1.0 ? 64 : clamp(Math.round(66 + dtIqr * 5.5), 66, 96));
-
   const v1 = mean(kin1.map(s => s.v));
   const v2 = mean(kin2.map(s => s.v));
   const speedRatio = Math.min(v1, v2) / Math.max(v1, v2, 0.001);
@@ -343,9 +351,14 @@ function evaluateInvarianceAndPolling(kin1, kin2, shiftedNode) {
   const prePathDiff = preN >= 4 ? preDiffSum / preN : 15;
   const cloned = preN >= 4 && prePathDiff < 4.5;
 
+  // Pe iOS/Safari polling-ul e blocat la 60/120Hz (dtIQR ≈ 0), dar traseul uman variază clar (> 10px)
+  const pollingScore = (dtIqr < 0.25 && prePathDiff < 10)
+    ? 0
+    : (dtIqr < 1.0 ? 74 : clamp(Math.round(66 + dtIqr * 5.5), 66, 96));
+
   let consistencyScore = 85;
   if (cloned || speedRatio > 0.995) {
-    consistencyScore = 10; // Clonare prea fidelă între treceri
+    consistencyScore = 10;
   } else if (speedRatio >= 0.55) {
     consistencyScore = 90;
   } else {
@@ -360,7 +373,6 @@ function evaluateInvarianceAndPolling(kin1, kin2, shiftedNode) {
     raw: `dtIQR:${dtIqr.toFixed(1)}ms | sim:${Math.round(speedRatio * 100)}% | preDiff:${prePathDiff.toFixed(1)}px`
   };
 }
-
 function mean(arr) {
   return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
 }
