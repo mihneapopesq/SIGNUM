@@ -58,6 +58,7 @@ function setEdgeIndicator(isOffline, colo = '') {
   appState.offlineMode = isOffline;
   const pill = document.getElementById('edgeStatusLight');
   const text = document.getElementById('edgeStatusText');
+  if (!pill || !text) return;
   if (isOffline) {
     pill.className = 'sp-status-light notice';
     text.textContent = 'Offline Demo Mode';
@@ -281,7 +282,6 @@ function updateFriendlyWidget(res) {
     sub.textContent = "You're good to sign in";
     hiddenToken.value = res.token || '';
     submitBtn.disabled = false;
-    document.getElementById('tokenVerifyInput').value = res.token || '';
   } else if (vNorm === 'ambiguous') {
     widget.className = 'fc-widget state-retry';
     iconBox.innerHTML = buildRetrySvg(20);
@@ -660,7 +660,6 @@ function renderXRayTab(session, res) {
     token: res.token
   };
   document.getElementById('rawJsonOutput').textContent = JSON.stringify(jsonSummary, null, 2);
-  if (res.token) document.getElementById('tokenVerifyInput').value = res.token;
 
   renderXRayCanvas(document.getElementById('xrayCanvas'), session, res, appState.xrayMode);
   renderPowerLawCanvas(document.getElementById('powerLawCanvas'), session, res);
@@ -1038,8 +1037,8 @@ async function init() {
     runBotSimulation(level);
   });
 
-  // Top tabs
-  document.querySelectorAll('.sp-tab').forEach((btn) => {
+  // View switchers (Login <-> X-Ray)
+  document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
@@ -1072,31 +1071,6 @@ async function init() {
     a.download = `signum_${appState.lastSession.source}_${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  });
-
-  document.getElementById('btnVerifyToken').addEventListener('click', async () => {
-    const token = document.getElementById('tokenVerifyInput').value.trim();
-    const badge = document.getElementById('hmacCheckBadge');
-    const out = document.getElementById('tokenVerifyResult');
-    if (!token) {
-      out.textContent = 'Paste a pohi_2080_... token to check its signature.';
-      return;
-    }
-    try {
-      const res = await fetch('/api/verify-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token })
-      });
-      const data = await res.json();
-      badge.className = 'sp-badge ' + (data.valid ? 'positive' : 'negative');
-      badge.textContent = data.valid ? 'VALID SIGNATURE' : 'REJECTED';
-      out.textContent = data.reason + (data.claims ? ` (score: ${data.claims.score}, sensor: ${data.claims.mode || 'ok'})` : '');
-    } catch {
-      badge.className = 'sp-badge notice';
-      badge.textContent = 'OFFLINE';
-      out.textContent = 'HMAC-SHA256 verification requires a live connection to Cloudflare Edge (/api/verify-token).';
-    }
   });
 
   document.getElementById('btnClearAudit').addEventListener('click', () => {

@@ -254,7 +254,7 @@ html, body {
    ========================================================================== */
 .login-stage {
   max-width: 440px;
-  margin: 22px auto 0;
+  margin: 56px auto 0;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -644,10 +644,14 @@ html, body {
 
 .xray-grid {
   display: grid;
-  grid-template-columns: 1.2fr 1fr;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
   gap: 16px;
+  align-items: start;
 }
-@media (max-width: 900px) { .xray-grid { grid-template-columns: 1fr; } }
+.xray-grid > * {
+  min-width: 0;
+}
+@media (max-width: 900px) { .xray-grid { grid-template-columns: minmax(0, 1fr); } }
 
 .section-title {
   font-size: 12px;
@@ -660,6 +664,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .xray-canvas-wrap {
@@ -687,9 +692,9 @@ html, body {
 
 .meter-list { display: flex; flex-direction: column; gap: 11px; }
 .meter-item { display: flex; flex-direction: column; gap: 4px; }
-.meter-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.meter-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .meter-label { font-size: 13px; font-weight: 600; color: var(--spectrum-gray-900); }
-.meter-value { font-family: var(--spectrum-font-mono); font-size: 12px; color: var(--spectrum-gray-800); }
+.meter-value { font-family: var(--spectrum-font-mono); font-size: 12px; color: var(--spectrum-gray-800); text-align: right; }
 
 .sp-meter-track {
   height: 6px;
@@ -714,6 +719,8 @@ html, body {
   color: var(--spectrum-gray-600);
   display: flex;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .sp-code {
@@ -726,8 +733,10 @@ html, body {
   padding: 12px;
   color: var(--spectrum-gray-800);
   overflow-x: auto;
-  max-height: 240px;
-  white-space: pre;
+  max-width: 100%;
+  max-height: 220px;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .audit-list { display: flex; flex-direction: column; gap: 7px; max-height: 210px; overflow-y: auto; }
@@ -735,7 +744,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
+  flex-wrap: wrap;
   padding: 8px 11px;
   border-radius: var(--spectrum-radius-sm);
   background: var(--spectrum-gray-75);

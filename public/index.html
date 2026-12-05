@@ -8,29 +8,6 @@
 </head>
 <body>
   <div class="sp-shell">
-    <header class="sp-header" id="mainHeader">
-      <div class="sp-brand">
-        <div class="sp-logo" aria-hidden="true">S</div>
-        <div>
-          <div class="sp-brand-title">
-            SIGNUM 2080
-            <span class="sp-badge accent">PoHI</span>
-          </div>
-          <div class="sp-brand-sub">Human verification powered by motor control &amp; reflex</div>
-        </div>
-      </div>
-
-      <nav class="sp-tabs" id="mainTabs" role="tablist" aria-label="View mode">
-        <button class="sp-tab is-selected" role="tab" aria-selected="true" data-tab="login">Client Login</button>
-        <button class="sp-tab" role="tab" aria-selected="false" data-tab="xray">Analysis &amp; X-Ray</button>
-      </nav>
-
-      <div class="sp-status-light positive" id="edgeStatusLight">
-        <span class="sp-status-dot"></span>
-        <span id="edgeStatusText">Cloudflare Edge</span>
-      </div>
-    </header>
-
     <!-- Client login view with compact Friendly-Captcha-style verification widget -->
     <section class="sp-tab-panel is-active" id="panel-login" role="tabpanel">
       <div class="login-stage">
@@ -83,9 +60,15 @@
         <div class="demo-strip">
           <div class="demo-strip-head">
             <span>Demo &amp; Bot Testing</span>
-            <a href="?view=xray" target="_blank" rel="noopener" style="color:#78bbfa; text-decoration:none; font-size:11px;">
-              Open X-Ray window ↗
-            </a>
+            <div style="display:flex; align-items:center; gap:8px; text-transform:none; letter-spacing:0;">
+              <button type="button" data-tab="xray" style="background:none; border:none; padding:0; color:#78bbfa; cursor:pointer; font:inherit; font-size:11px; font-weight:600;">
+                Analysis &amp; X-Ray
+              </button>
+              <span style="color:var(--spectrum-gray-500);">·</span>
+              <a href="?view=xray" target="_blank" rel="noopener" style="color:#78bbfa; text-decoration:none; font-size:11px;">
+                Open window ↗
+              </a>
+            </div>
           </div>
           <div class="demo-strip-row">
             <select class="sp-select" id="botLevelSelect" aria-label="Bot attack profile">
@@ -103,9 +86,12 @@
     <!-- Separate forensic X-Ray console (live synced with the login view) -->
     <section class="sp-tab-panel" id="panel-xray" role="tabpanel">
       <div class="xray-banner-sync">
-        <span>
-          <strong>Live sync active:</strong> every check run from the Login screen updates here automatically.
-        </span>
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <button type="button" class="sp-btn sm" data-tab="login">← Back to Login</button>
+          <span>
+            <strong>Live sync active:</strong> every check run from the Login screen updates here automatically.
+          </span>
+        </div>
         <span class="sp-badge accent" id="syncPulseBadge">Ready</span>
       </div>
 
@@ -141,17 +127,12 @@
           <div class="sp-card">
             <div class="sp-card-body">
               <div class="section-title">
-                <span>Token Signature Check (Edge HMAC-SHA256)</span>
-                <span class="sp-badge" id="hmacCheckBadge">Ready</span>
+                <span>Recent Checks</span>
+                <button class="sp-btn quiet sm" id="btnClearAudit">Clear</button>
               </div>
-              <p style="font-size:12px; color:var(--spectrum-gray-600); margin-bottom:10px;">
-                Change even a single character to see Cloudflare Edge reject the tampered token.
-              </p>
-              <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                <input class="sp-input" id="tokenVerifyInput" style="flex:1; min-width:220px; font-family:var(--spectrum-font-mono); font-size:12px;" placeholder="pohi_2080_..." />
-                <button class="sp-btn primary sm" id="btnVerifyToken">Verify signature</button>
+              <div class="audit-list" id="auditList">
+                <div style="font-size:12px; color:var(--spectrum-gray-600);">No checks recorded yet.</div>
               </div>
-              <div id="tokenVerifyResult" style="margin-top:8px; font-size:12px; color:var(--spectrum-gray-700);"></div>
             </div>
           </div>
         </div>
@@ -163,7 +144,7 @@
                 <span>PoHI Confidence Score</span>
                 <span class="sp-badge" id="xrayVerdictBadge">No session yet</span>
               </div>
-              <div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:14px;">
+              <div style="display:flex; align-items:baseline; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:14px;">
                 <div style="font-size:28px; font-weight:800; color:var(--spectrum-gray-900);" id="xrayOverallScore">-- / 100</div>
                 <div style="font-size:12px; color:var(--spectrum-gray-600);" id="xrayMetaInfo">Sensor: -- · Mode: --</div>
               </div>
@@ -206,15 +187,6 @@
           <div class="sp-card">
             <div class="sp-card-body">
               <div class="section-title">
-                <span>Drop-in Embed (2 lines)</span>
-                <a href="./embed-demo.html" target="_blank" rel="noopener" style="color:#78bbfa; text-decoration:none; font-size:11px; text-transform:none; letter-spacing:0;">
-                  Live embed demo ↗
-                </a>
-              </div>
-              <pre class="sp-code">&lt;script type="module" src="https://signum.caruntudana.workers.dev/signum-widget.js"&gt;&lt;/script&gt;
-&lt;signum-verify theme="light"&gt;&lt;/signum-verify&gt;</pre>
-
-              <div class="section-title" style="margin-top:14px;">
                 <span>Session Telemetry (JSON)</span>
                 <div style="display:flex; gap:6px;">
                   <button class="sp-btn sm" id="btnExportJson">Export JSON</button>
@@ -222,18 +194,6 @@
                 </div>
               </div>
               <pre class="sp-code" id="rawJsonOutput">{ "status": "Waiting for a check..." }</pre>
-            </div>
-          </div>
-
-          <div class="sp-card">
-            <div class="sp-card-body">
-              <div class="section-title">
-                <span>Recent Checks</span>
-                <button class="sp-btn quiet sm" id="btnClearAudit">Clear</button>
-              </div>
-              <div class="audit-list" id="auditList">
-                <div style="font-size:12px; color:var(--spectrum-gray-600);">No checks recorded yet.</div>
-              </div>
             </div>
           </div>
         </div>
