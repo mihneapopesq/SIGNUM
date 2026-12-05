@@ -65,38 +65,26 @@ function generateConstellationFromSeed(seedHex) {
   const seedInt = parseInt(seedHex.slice(0, 8), 16) || 0x2080cafe;
   const rand = mulberry32(seedInt);
 
-  // Pick 4 to 6 nodes (biased toward 5-6 for richer curvature samples).
-  const counts = [5, 5, 6, 6, 4];
-  const nodeCount = counts[Math.floor(rand() * counts.length)];
-
+  // Match P2 arena's 4-node normalized format ({ x, y } in 0..1) while keeping rx/ry aliases.
+  const nodeCount = 4;
   const nodes = [];
-  const xStep = 0.74 / Math.max(1, nodeCount - 1);
+  const xStep = 0.68 / (nodeCount - 1);
   const baseFlip = rand() > 0.5 ? 1 : -1;
 
   for (let i = 0; i < nodeCount; i++) {
-    const rx = Math.max(0.11, Math.min(0.89, 0.13 + i * xStep + (rand() - 0.5) * 0.08));
+    const rx = Number(Math.max(0.14, Math.min(0.86, 0.16 + i * xStep + (rand() - 0.5) * 0.08)).toFixed(4));
     const wave = i % 2 === 0 ? baseFlip : -baseFlip;
-    const ry = wave > 0 ? 0.56 + rand() * 0.25 : 0.20 + rand() * 0.24;
-    nodes.push({
-      id: i + 1,
-      label: `N${i + 1}`,
-      rx: Number(rx.toFixed(4)),
-      ry: Number(ry.toFixed(4))
-    });
+    const ry = Number((wave > 0 ? 0.58 + rand() * 0.24 : 0.18 + rand() * 0.24).toFixed(4));
+    nodes.push({ id: i + 1, label: `N${i + 1}`, x: rx, y: ry, rx, ry });
   }
-
-  // Always pick an interior node for perturbation (never the first or last one).
-  const interiorChoices = [];
-  for (let step = 1; step <= nodeCount - 2; step++) interiorChoices.push(step);
-  const targetVisitStep = interiorChoices[Math.floor(rand() * interiorChoices.length)];
 
   return {
     nodes,
     perturbationConfig: {
-      targetVisitStep,
-      triggerRadiusRatio: Number((0.18 + rand() * 0.05).toFixed(3)),
-      shiftRatio: Number((0.062 + rand() * 0.02).toFixed(3)),
-      directionSign: rand() > 0.5 ? 1 : -1
+      minPx: 26,
+      maxPx: 42,
+      trigMinPx: 75,
+      trigMaxPx: 115
     }
   };
 }

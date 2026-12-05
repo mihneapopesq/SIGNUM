@@ -3,6 +3,7 @@
 .gitignore
 .assetsignore
 .dev.vars
+.wrangler
 wrangler.jsonc
 README.md
 CONTRACT.md
