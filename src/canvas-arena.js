@@ -1,709 +1,681 @@
-// Interactive canvas arena baseline (temporary placeholder until P2 merges their version).
-// Supports variable 4-6 node constellations, interior-node perturbation, PointerEvent
-// coalesced sampling, synthetic bot playback, and X-Ray / 2/3 power-law rendering.
+/**
+ * src/canvas-arena.js — Persoana 2 (Arena interactiva, senzori & X-Ray)
+ *
+ * Flux: IDLE -> PASS_1 -> IDLE -> PASS_2 (cu perturbatie) -> RESULT
+ * Contract de date (P1/P3):
+ *  - Punct: { x, y, t, pressure, pointerType }
+ *  - x, y in pixeli CSS relativ la canvas; t si perturbationTime in ms
+ *  - Nodurile din config (P3) sunt normalizate 0..1
+ */
 
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
 
-export function initArena(canvas, initialChallenge, callbacks = {}) {
-  const ctx = canvas.getContext('2d');
-  const state = {
-    challenge: initialChallenge,
-    width: 680,
-    height: 390,
-    dpr: Math.min(window.devicePixelRatio || 1, 2),
+/* ───────────── PRNG determinist (acelasi seed => aceeasi constelatie si perturbatie) ───────────── */
+
+function xmur3(str) {
+  let h = 1779033703 ^ str.length;
+  for (let i = 0; i < str.length; i++) {
+    h = Math.imul(h ^ str.charCodeAt(i), 3432918353);
+    h = (h << 13) | (h >>> 19);
+  }
+  h = Math.imul(h ^ (h >>> 16), 2246822507);
+  h = Math.imul(h ^ (h >>> 13), 3266489909);
+  return (h ^= h >>> 16) >>> 0;
+}
+
+function mulberry32(a) {
+  return function () {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function rngFromSeed(seed) {
+  return mulberry32(xmur3(String(seed)));
+}
+
+/** Genereaza 4 noduri normalizate (0..1) cu distanta minima intre ele. */
+export function generateNodes(seed) {
+  const rng = rngFromSeed(seed + ':nodes');
+  const M = 0.14;
+  const MIN = 0.28;
+  for (let attempt = 0; attempt < 300; attempt++) {
+    const pts = [];
+    for (let guard = 0; pts.length < 4 && guard < 100; guard++) {
+      const p = { x: lerp(M, 1 - M, rng()), y: lerp(M, 1 - M, rng()) };
+      if (pts.every((q) => Math.hypot(p.x - q.x, p.y - q.y) >= MIN)) pts.push(p);
+    }
+    if (pts.length === 4) return pts;
+  }
+  return [{ x: 0.2, y: 0.3 }, { x: 0.75, y: 0.2 }, { x: 0.8, y: 0.75 }, { x: 0.3, y: 0.8 }];
+}
+
+/* ───────────── Geometrie & procesare vizuala ───────────── */
+
+// Distanta minima de la punctul c la segmentul [a, b] (evita ratarea nodurilor la miscari rapide)
+function distSeg(a, b, c) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const l2 = dx * dx + dy * dy;
+  const t = l2 ? clamp(((c.x - a.x) * dx + (c.y - a.y) * dy) / l2, 0, 1) : 0;
+  return Math.hypot(a.x + t * dx - c.x, a.y + t * dy - c.y);
+}
+
+// Viteza netezita pe o fereastra de k puncte (pentru heatmap si graficul X-Ray)
+function smoothSpeeds(pts, k = 3) {
+  return pts.map((p, i) => {
+    const q = pts[Math.max(0, i - k)];
+    return Math.hypot(p.x - q.x, p.y - q.y) / Math.max(1, p.t - q.t);
+  });
+}
+
+// Verifica daca dispozitivul trimite presiune reala (Wacom/stylus) sau constanta (mouse/touch)
+function pressureVaries(pts) {
+  let lo = 1;
+  let hi = 0;
+  for (const p of pts) {
+    if (p.pressure < lo) lo = p.pressure;
+    if (p.pressure > hi) hi = p.pressure;
+  }
+  return hi - lo > 0.02;
+}
+
+/* ───────────── Stare & ciclu de viata ───────────── */
+
+let A = null;
+const PALETTE = { bg: '#070a12', cyan: '#22d3ee', magenta: '#ff2d95', orange: '#ffa31a' };
+
+export function initArena(canvas, config = {}, callbacks = {}) {
+  destroyArena();
+  // Blocheaza scroll-ul, zoom-ul si selectia de text pe mobil/tableta
+  const s = canvas.style;
+  s.touchAction = 'none';
+  s.overscrollBehavior = 'none';
+  s.userSelect = 'none';
+  s.webkitUserSelect = 'none';
+  s.webkitTouchCallout = 'none';
+
+  A = {
+    canvas,
+    ctx: canvas.getContext('2d'),
+    cb: callbacks,
+    hud: config.hud !== false,
+    xray: false,
+    synth: false,
+    synthUsed: false,
+    raf: 0,
+    finishTimer: 0,
+  };
+  bind();
+  setup(config);
+
+  // Recalculeaza coordonatele daca se redimensioneaza fereastra sau se roteste telefonul
+  A.ro = new ResizeObserver(() => {
+    const r = canvas.getBoundingClientRect();
+    if (Math.abs(r.width - A.w) < 1 && Math.abs(r.height - A.h) < 1) return;
+    const hadProgress = A.step > 1 || A.active;
+    layout();
+    resetSession();
+    if (hadProgress) A.msg = 'Ecranul s-a redimensionat. Reia de la Pasul 1.';
+  });
+  A.ro.observe(canvas);
+  loop();
+}
+
+export function destroyArena() {
+  if (!A) return;
+  cancelAnimationFrame(A.raf);
+  clearTimeout(A.finishTimer);
+  A.ro?.disconnect();
+  for (const [type, fn] of Object.entries(A.on)) A.canvas.removeEventListener(type, fn);
+  A = null;
+}
+
+/** Fara argument: reia cu aceleasi noduri. Cu config nou ({seed, nodes?}): constelatie noua. */
+export function resetArena(config) {
+  if (!A) return;
+  if (config) setup(config);
+  else resetSession();
+}
+
+function setup(config) {
+  A.seed = String(config.seed ?? Date.now().toString(36));
+  A.nodesNorm =
+    Array.isArray(config.nodes) && config.nodes.length === 4
+      ? config.nodes.map((n) => ({ x: n.x, y: n.y }))
+      : generateNodes(A.seed);
+  A.pc = { minPx: 20, maxPx: 40, trigMinPx: 70, trigMaxPx: 110, ...(config.perturbationConfig || {}) };
+  layout();
+  resetSession();
+}
+
+// Scaleaza nodurile si parametrii perturbatiei proportional cu dimensiunea canvas-ului
+function layout() {
+  const r = A.canvas.getBoundingClientRect();
+  A.w = Math.max(1, r.width);
+  A.h = Math.max(1, r.height);
+  A.dpr = window.devicePixelRatio || 1;
+  A.canvas.width = Math.round(A.w * A.dpr);
+  A.canvas.height = Math.round(A.h * A.dpr);
+  A.nodes = A.nodesNorm.map((n) => ({ x: n.x * A.w, y: n.y * A.h }));
+  A.r = Math.max(16, Math.min(A.w, A.h) * 0.035);
+  A.hit = A.r * 1.6;
+  const scale = clamp(Math.min(A.w, A.h) / 700, 0.7, 1.3);
+  const rng = rngFromSeed(A.seed + ':pert');
+  A.plan = {
+    angle: rng() * TAU,
+    mag: lerp(A.pc.minPx, A.pc.maxPx, rng()) * scale,
+    trig: lerp(A.pc.trigMinPx, A.pc.trigMaxPx, rng()) * scale,
+  };
+}
+
+function resetSession() {
+  clearTimeout(A.finishTimer);
+  Object.assign(A, {
     step: 1,
-    drawing: false,
-    playingBot: false,
-    botAnimId: null,
-    nodes: [],
-    currentStroke: [],
-    visitedOrder: [],
-    pass1: null,
-    pass1Order: null,
-    pass2: null,
-    perturbationEvent: { triggered: false },
-    ripples: []
-  };
-
-  const getHitRadius = () => clamp(Math.min(state.width, state.height) * 0.088, 26, 38);
-
-  function buildNodesFromChallenge() {
-    const ch = state.challenge;
-    if (!ch || !ch.nodes) return [];
-    return ch.nodes.map((n) => ({
-      ...n,
-      baseX: n.rx * state.width,
-      baseY: n.ry * state.height,
-      x: n.rx * state.width,
-      y: n.ry * state.height,
-      hit: false,
-      shifted: false
-    }));
-  }
-
-  function resize() {
-    const rect = canvas.parentElement.getBoundingClientRect();
-    state.width = Math.max(280, Math.floor(rect.width));
-    state.height = Math.max(320, Math.floor(rect.height));
-    state.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = state.width * state.dpr;
-    canvas.height = state.height * state.dpr;
-    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
-    state.nodes = buildNodesFromChallenge();
-  }
-
-  function resetPassNodes() {
-    state.nodes.forEach((n) => {
-      n.x = n.baseX;
-      n.y = n.baseY;
-      n.hit = false;
-      n.shifted = false;
-    });
-  }
-
-  function resetArena() {
-    if (state.botAnimId) cancelAnimationFrame(state.botAnimId);
-    state.step = 1;
-    state.drawing = false;
-    state.playingBot = false;
-    state.currentStroke = [];
-    state.visitedOrder = [];
-    state.pass1 = null;
-    state.pass1Order = null;
-    state.pass2 = null;
-    state.perturbationEvent = { triggered: false };
-    state.ripples = [];
-    state.nodes = buildNodesFromChallenge();
-    callbacks.onStateChange?.({ step: 1, visitedCount: 0, totalNodes: state.nodes.length });
-  }
-
-  function setChallenge(newChallenge) {
-    state.challenge = newChallenge;
-    resetArena();
-  }
-
-  function triggerInteriorPerturbation(targetNode, px, py, t, visitStep) {
-    const cfg = state.challenge.perturbationConfig || {};
-    const diag = Math.hypot(state.width, state.height);
-
-    // Derive approach heading from the last few samples so the jump is truly perpendicular to hand momentum.
-    let dx = targetNode.x - px;
-    let dy = targetNode.y - py;
-    if (state.currentStroke.length >= 4) {
-      const ref = state.currentStroke[state.currentStroke.length - 4];
-      const mvx = px - ref.x;
-      const mvy = py - ref.y;
-      if (Math.hypot(mvx, mvy) > 6) {
-        dx = mvx;
-        dy = mvy;
-      }
-    }
-    const len = Math.hypot(dx, dy) || 1;
-    const ux = dx / len;
-    const uy = dy / len;
-
-    const sign = cfg.directionSign || 1;
-    let perpX = -uy * sign;
-    let perpY = ux * sign;
-    const shiftMag = clamp((cfg.shiftRatio || 0.068) * diag, 26, 44);
-    const margin = 44;
-
-    let newX = targetNode.x + perpX * shiftMag;
-    let newY = targetNode.y + perpY * shiftMag;
-
-    if (newX < margin || newX > state.width - margin || newY < margin || newY > state.height - margin) {
-      perpX = -perpX;
-      perpY = -perpY;
-      newX = clamp(targetNode.x + perpX * shiftMag, margin, state.width - margin);
-      newY = clamp(targetNode.y + perpY * shiftMag, margin, state.height - margin);
-    }
-
-    state.perturbationEvent = {
-      triggered: true,
-      time: t,
-      nodeId: targetNode.id,
-      visitStep,
-      oldX: targetNode.x,
-      oldY: targetNode.y,
-      newX,
-      newY,
-      shiftPx: Math.hypot(newX - targetNode.x, newY - targetNode.y),
-      triggerPointerX: px,
-      triggerPointerY: py,
-      approachUx: ux,
-      approachUy: uy,
-      perpX,
-      perpY
-    };
-
-    targetNode.x = newX;
-    targetNode.y = newY;
-    targetNode.shifted = true;
-    state.ripples.push({ x: state.perturbationEvent.oldX, y: state.perturbationEvent.oldY, r: 10, alpha: 0.85, color: '#e68619' });
-    state.ripples.push({ x: newX, y: newY, r: 8, alpha: 0.95, color: '#e34850' });
-    callbacks.onPerturbation?.(state.perturbationEvent);
-  }
-
-  function recordPoint(x, y, t, pressure, pointerType) {
-    if (!state.drawing) return;
-    state.currentStroke.push({
-      x,
-      y,
-      t,
-      pressure: typeof pressure === 'number' ? pressure : 0.5,
-      pointerType: pointerType || 'mouse'
-    });
-
-    const hitRadius = getHitRadius();
-    const total = state.nodes.length;
-    const cfg = state.challenge.perturbationConfig || {};
-    const targetVisitStep = clamp(cfg.targetVisitStep ?? 2, 1, Math.max(1, total - 2));
-
-    // Shift an interior node during pass 2 once the user approaches it.
-    if (state.step === 2 && !state.perturbationEvent.triggered && state.visitedOrder.length === targetVisitStep) {
-      const diag = Math.hypot(state.width, state.height);
-      const triggerR = clamp((cfg.triggerRadiusRatio || 0.2) * diag, 65, 165);
-      let candidate = null;
-      let bestD = Infinity;
-      for (const n of state.nodes) {
-        if (n.hit) continue;
-        const d = Math.hypot(n.x - x, n.y - y);
-        if (d < triggerR && d > hitRadius + 14 && d < bestD) {
-          bestD = d;
-          candidate = n;
-        }
-      }
-      if (candidate) {
-        triggerInteriorPerturbation(candidate, x, y, t, targetVisitStep);
-      }
-    }
-
-    for (const node of state.nodes) {
-      if (!node.hit && Math.hypot(node.x - x, node.y - y) <= hitRadius) {
-        node.hit = true;
-        state.visitedOrder.push(node.id);
-        state.ripples.push({
-          x: node.x,
-          y: node.y,
-          r: 10,
-          alpha: 0.9,
-          color: state.step === 1 ? '#378ef0' : '#2d9d78'
-        });
-
-        callbacks.onStateChange?.({
-          step: state.step,
-          visitedCount: state.visitedOrder.length,
-          totalNodes: total
-        });
-
-        if (state.visitedOrder.length === total) {
-          finishStep();
-          break;
-        }
-      }
-    }
-  }
-
-  function finishStep() {
-    state.drawing = false;
-    if (state.step === 1) {
-      state.pass1 = [...state.currentStroke];
-      state.pass1Order = [...state.visitedOrder];
-      state.step = 2;
-      state.currentStroke = [];
-      state.visitedOrder = [];
-      resetPassNodes();
-      callbacks.onStateChange?.({ step: 2, visitedCount: 0, totalNodes: state.nodes.length });
-    } else if (state.step === 2) {
-      state.pass2 = [...state.currentStroke];
-      state.step = 3;
-      callbacks.onStateChange?.({ step: 3, visitedCount: state.nodes.length, totalNodes: state.nodes.length });
-      const pe = state.perturbationEvent;
-      callbacks.onComplete?.({
-        sessionHash: state.challenge.challengeId || `sess_${Date.now()}`,
-        challengeId: state.challenge.challengeId,
-        challengeToken: state.challenge.challengeToken,
-        source: 'human',
-        botLevel: null,
-        viewport: { width: state.width, height: state.height },
-        nodes: state.nodes.map(({ id, label, rx, ry, baseX, baseY }) => ({ id, label, x: baseX, y: baseY, baseX, baseY, rx, ry })),
-        shiftedNode: pe?.triggered
-          ? { id: pe.nodeId, oldX: pe.oldX, oldY: pe.oldY, newX: pe.newX, newY: pe.newY, perturbationTime: pe.time }
-          : null,
-        pass1: state.pass1,
-        pass2: state.pass2,
-        visitedOrder: state.pass1Order || state.nodes.map((n) => n.id)
-      });
-    }
-  }
-
-  function getPos(e) {
-    const rect = canvas.getBoundingClientRect();
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
-  }
-
-  canvas.addEventListener('pointerdown', (e) => {
-    if (state.playingBot || state.step === 3) return;
-    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
-    state.drawing = true;
-    state.currentStroke = [];
-    state.visitedOrder = [];
-    resetPassNodes();
-    if (state.step === 2) state.perturbationEvent = { triggered: false };
-    const pos = getPos(e);
-    recordPoint(pos.x, pos.y, performance.now(), e.pressure, e.pointerType);
+    active: false,
+    synthUsed: false, // FIX 2: reseteaza eticheta de bot la sesiune noua
+    stats: { coalescedPoints: 0, plainPoints: 0 }, // Reseteaza contoarele de senzori per sesiune
+    points: [],
+    order: [],
+    passes: { 1: [], 2: [] },
+    orders: { 1: [], 2: [] },
+    nodesCur: A.nodes.map((n) => ({ ...n })),
+    fired: null,
+    firedAtWall: 0,
+    pertTime: null,
+    reachedAt: null,
+    finishTimer: 0,
+    pointerId: null,
+    telemetry: null,
+    msg: 'Uneste cele 4 noduri dintr-o singura linie. Incepe de pe oricare.',
   });
+  emitState();
+}
 
-  canvas.addEventListener('pointermove', (e) => {
-    if (!state.drawing || state.playingBot) return;
-    // Prefer coalesced events for high-frequency hardware sensors, falling back to the base event.
-    const raw = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
-    const list = raw && raw.length > 0 ? raw : [e];
-    for (const ev of list) {
-      const pos = getPos(ev);
-      recordPoint(pos.x, pos.y, ev.timeStamp || performance.now(), ev.pressure, ev.pointerType);
-      if (!state.drawing) break;
-    }
-  });
+export function getState() {
+  if (!A) return 'IDLE';
+  return A.step === 3 ? 'RESULT' : A.active ? `PASS_${A.step}` : 'IDLE';
+}
 
-  const onStrokeEnd = () => {
-    if (!state.drawing || state.playingBot) return;
-    state.drawing = false;
-    if (state.visitedOrder.length < state.nodes.length) {
-      state.currentStroke = [];
-      state.visitedOrder = [];
-      resetPassNodes();
-      if (state.step === 2) state.perturbationEvent = { triggered: false };
-      callbacks.onInterrupted?.();
-    }
-  };
-  canvas.addEventListener('pointerup', onStrokeEnd);
-  canvas.addEventListener('pointercancel', onStrokeEnd);
+function emitState() {
+  A.cb.onStateChange?.({ state: getState(), step: A.step });
+}
 
-  // Replays a synthetic bot session directly on the canvas so judges can watch the attack live.
-  function playSyntheticStroke(botSession, onFinished) {
-    resetArena();
-    state.playingBot = true;
-    const hitR = getHitRadius();
-    const pass1Pts = Array.isArray(botSession.pass1) ? botSession.pass1 : [];
-    const pass2Pts = Array.isArray(botSession.pass2) ? botSession.pass2 : [];
-    const shifted = botSession.shiftedNode || null;
+/* ───────────── API public pentru P3 (app.js & bot-attacker.js) ───────────── */
 
-    const animatePass = (pts, passNum, shiftedNode, doneCb) => {
-      state.step = passNum;
-      state.currentStroke = [];
-      state.visitedOrder = [];
-      resetPassNodes();
-      callbacks.onStateChange?.({ step: passNum, visitedCount: 0, totalNodes: state.nodes.length, isBot: true });
-
-      let idx = 0;
-      let pertShown = false;
-
-      const stepFrame = () => {
-        if (!state.playingBot) return;
-        for (let k = 0; k < 2 && idx < pts.length; k++, idx++) {
-          const pt = pts[idx];
-          state.currentStroke.push(pt);
-
-          if (passNum === 2 && shiftedNode && !pertShown && pt.t >= shiftedNode.perturbationTime) {
-            pertShown = true;
-            state.perturbationEvent = {
-              triggered: true,
-              time: shiftedNode.perturbationTime,
-              nodeId: shiftedNode.id,
-              oldX: shiftedNode.oldX,
-              oldY: shiftedNode.oldY,
-              newX: shiftedNode.newX,
-              newY: shiftedNode.newY
-            };
-            const targetNode = state.nodes.find((n) => n.id === shiftedNode.id);
-            if (targetNode) {
-              targetNode.x = shiftedNode.newX;
-              targetNode.y = shiftedNode.newY;
-              targetNode.shifted = true;
-              state.ripples.push({ x: shiftedNode.oldX, y: shiftedNode.oldY, r: 10, alpha: 0.85, color: '#e68619' });
-              state.ripples.push({ x: shiftedNode.newX, y: shiftedNode.newY, r: 8, alpha: 0.95, color: '#e34850' });
-            }
-            callbacks.onPerturbation?.(state.perturbationEvent);
-          }
-
-          for (const n of state.nodes) {
-            if (!n.hit && Math.hypot(n.x - pt.x, n.y - pt.y) <= hitR) {
-              n.hit = true;
-              state.visitedOrder.push(n.id);
-              state.ripples.push({ x: n.x, y: n.y, r: 10, alpha: 0.85, color: '#e34850' });
-              callbacks.onStateChange?.({ step: passNum, visitedCount: state.visitedOrder.length, totalNodes: state.nodes.length, isBot: true });
-            }
-          }
-        }
-
-        if (idx < pts.length) {
-          state.botAnimId = requestAnimationFrame(stepFrame);
-        } else {
-          if (passNum === 1) state.pass1 = pts;
-          else state.pass2 = pts;
-          doneCb();
-        }
-      };
-
-      state.botAnimId = requestAnimationFrame(stepFrame);
-    };
-
-    animatePass(pass1Pts, 1, null, () => {
-      setTimeout(() => {
-        if (!state.playingBot) return;
-        animatePass(pass2Pts, 2, shifted, () => {
-          state.playingBot = false;
-          state.step = 3;
-          callbacks.onStateChange?.({ step: 3, visitedCount: state.nodes.length, totalNodes: state.nodes.length, isBot: true });
-          onFinished?.(botSession);
-        });
-      }, 320);
-    });
-  }
-
-  function drawLine(points, color, width, alpha = 1) {
-    if (!points || points.length < 2) return;
-    ctx.save();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = width;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.globalAlpha = alpha;
-    ctx.beginPath();
-    ctx.moveTo(points[0].x, points[0].y);
-    for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  function render() {
-    const w = state.width;
-    const h = state.height;
-    ctx.clearRect(0, 0, w, h);
-
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
-    for (let gx = 24; gx < w; gx += 28) {
-      for (let gy = 24; gy < h; gy += 28) {
-        ctx.fillRect(gx, gy, 1.2, 1.2);
-      }
-    }
-
-    if (state.pass1) {
-      drawLine(state.pass1, '#378ef0', 2.4, state.step === 2 ? 0.25 : 0.45);
-    }
-
-    if (state.pass2 && state.step === 3) {
-      drawLine(state.pass2, state.playingBot ? '#e34850' : '#2d9d78', 3.0, 0.9);
-    }
-
-    if (state.currentStroke.length > 1) {
-      const col = state.playingBot ? '#e34850' : (state.step === 1 ? '#378ef0' : '#2d9d78');
-      drawLine(state.currentStroke, col, 3.2, 0.95);
-    }
-
-    if (state.perturbationEvent?.triggered) {
-      const p = state.perturbationEvent;
-      ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = 'rgba(230, 134, 25, 0.75)';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(p.oldX, p.oldY, 14, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      ctx.moveTo(p.oldX, p.oldY);
-      ctx.lineTo(p.newX, p.newY);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    for (let i = state.ripples.length - 1; i >= 0; i--) {
-      const rp = state.ripples[i];
-      rp.r += 2.0;
-      rp.alpha -= 0.04;
-      if (rp.alpha <= 0) {
-        state.ripples.splice(i, 1);
-        continue;
-      }
-      ctx.save();
-      ctx.strokeStyle = rp.color;
-      ctx.globalAlpha = rp.alpha;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    const hitR = getHitRadius();
-    state.nodes.forEach((n) => {
-      const col = n.shifted ? '#e68619' : (n.hit ? '#2d9d78' : '#378ef0');
-      ctx.save();
-      ctx.strokeStyle = n.hit ? 'rgba(45, 157, 120, 0.25)' : 'rgba(55, 142, 240, 0.16)';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, hitR, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.fillStyle = n.hit ? col : '#1d1d1d';
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, 14, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = n.hit ? '#ffffff' : col;
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, 4, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.font = '600 11px system-ui, -apple-system, sans-serif';
-      ctx.fillStyle = 'rgba(235, 235, 235, 0.78)';
-      ctx.textAlign = 'center';
-      ctx.fillText(n.label, n.x, n.y + 28);
-      ctx.restore();
-    });
-
-    requestAnimationFrame(render);
-  }
-
-  window.addEventListener('resize', resize);
-  resize();
-  requestAnimationFrame(render);
-
+export function getNodes() {
   return {
-    setChallenge,
-    resetArena,
-    getNodes: () => state.nodes.map(({ id, label, rx, ry, baseX, baseY, x, y }) => ({ id, label, rx, ry, baseX, baseY, x, y })),
-    getViewport: () => ({ width: state.width, height: state.height }),
-    playSyntheticStroke
+    nodes: A.nodes.map((n) => ({ ...n })),
+    nodesNorm: A.nodesNorm.map((n) => ({ ...n })),
+    radius: A.r,
+    hitRadius: A.hit,
+    canvas: { width: A.w, height: A.h },
   };
 }
 
-// Draws pass 1, pass 2, the geometric AI shadow, and the perturbation callout on the X-Ray canvas.
-export function renderXRay(canvas, session, analysis, vizMode = 'velocity') {
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(300, Math.floor(rect.width || 560));
-  const h = Math.max(240, Math.floor(rect.height || 300));
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = w * dpr;
-  canvas.height = h * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
+/** Returneaza unde va sari nodul `i` si raza de declansare (folosit de simulatorul de bot). */
+export function previewPerturbation(i) {
+  const from = A.nodes[i];
+  return {
+    from: { ...from },
+    to: targetFor(from),
+    triggerRadius: A.plan.trig,
+    magnitude: A.plan.mag,
+    angle: A.plan.angle,
+  };
+}
 
-  if (!session || !session.pass1) {
-    ctx.fillStyle = '#909090';
-    ctx.font = '13px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Finalizează o verificare sau rulează un Bot AI pentru vizualizarea X-Ray.', w / 2, h / 2);
+export function setXRay(on) {
+  if (A) A.xray = !!on;
+}
+
+export function exportSession(label) {
+  return buildTelemetry(label);
+}
+
+export function downloadSession(label) {
+  const data = JSON.stringify(buildTelemetry(label), null, 2);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+  a.download = `arena-${label || 'sesiune'}-${Date.now()}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+/**
+ * Reda un traseu sintetic (bot P3) prin acelasi pipeline ca un om:
+ * puncte -> detectie noduri -> perturbatie -> telemetrie.
+ */
+export function playSyntheticStroke(points, { speed = 1 } = {}) {
+  return new Promise((resolve) => {
+    if (!A || A.active || A.step > 2 || !points?.length) return resolve(false);
+    A.synth = true;
+    A.synthUsed = true;
+    if (!begin(points[0])) {
+      A.synth = false;
+      return resolve(false);
+    }
+    const t0 = points[0].t;
+    const start = performance.now();
+    let i = 1;
+    const tick = () => {
+      if (!A) return resolve(false);
+      const elapsed = (performance.now() - start) * speed;
+      while (A.active && i < points.length && points[i].t - t0 <= elapsed) move(points[i++]);
+      if (A.active && i < points.length) return requestAnimationFrame(tick);
+      if (A.active) finishStroke();
+      A.synth = false;
+      resolve(true);
+    };
+    requestAnimationFrame(tick);
+  });
+}
+
+/* ───────────── Achizitie senzori hardware (PointerEvent) ───────────── */
+
+function bind() {
+  const c = A.canvas;
+  const toPt = (ev, rect) => ({
+    x: ev.clientX - rect.left,
+    y: ev.clientY - rect.top,
+    t: ev.timeStamp,
+    pressure: ev.pressure,
+    pointerType: ev.pointerType,
+  });
+
+  A.on = {
+    pointerdown(ev) {
+      if (!ev.isPrimary || A.synth) return;
+      ev.preventDefault();
+      if (begin(toPt(ev, c.getBoundingClientRect()))) {
+        A.pointerId = ev.pointerId;
+        try {
+          c.setPointerCapture(ev.pointerId);
+        } catch {
+          /* ignorat pentru evenimente sintetice */
+        }
+      }
+    },
+    pointermove(ev) {
+      if (!A.active || A.synth || ev.pointerId !== A.pointerId) return;
+      ev.preventDefault();
+      const rect = c.getBoundingClientRect();
+      // Citeste toate punctele brute ale senzorului dintre doua frame-uri (cu fallback)
+      const co = ev.getCoalescedEvents ? ev.getCoalescedEvents() : [];
+      const list = co.length ? co : [ev];
+      if (co.length) A.stats.coalescedPoints += co.length;
+      else A.stats.plainPoints += 1;
+      for (const e of list) {
+        if (!A.active) break;
+        move(toPt(e, rect));
+      }
+    },
+    pointerup(ev) {
+      if (ev.pointerId === A.pointerId && A.active) finishStroke();
+    },
+    pointercancel(ev) {
+      if (ev.pointerId === A.pointerId && A.active) finishStroke();
+    },
+    contextmenu(ev) {
+      ev.preventDefault();
+    },
+  };
+  for (const [type, fn] of Object.entries(A.on)) c.addEventListener(type, fn, { passive: false });
+}
+
+/* ───────────── State Machine & Motor de Perturbatie ───────────── */
+
+function nodeAt(p) {
+  let best = -1;
+  let bd = A.hit;
+  A.nodesCur.forEach((n, i) => {
+    const d = Math.hypot(p.x - n.x, p.y - n.y);
+    if (d <= bd) {
+      bd = d;
+      best = i;
+    }
+  });
+  return best;
+}
+
+function begin(p) {
+  if (A.active || A.step > 2) return false;
+  const i = nodeAt(p);
+  if (i < 0) {
+    A.msg = 'Incepe de pe un nod luminos.';
+    return false;
+  }
+  Object.assign(A, {
+    active: true,
+    points: [p],
+    order: [i],
+    fired: null,
+    pertTime: null,
+    reachedAt: null,
+    nodesCur: A.nodes.map((n) => ({ ...n })),
+    msg: A.step === 1 ? 'Pasul 1: continua prin celelalte noduri.' : 'Pasul 2: repeta traseul.',
+  });
+  emitState();
+  A.cb.onPoint?.(p, { state: getState() });
+  return true;
+}
+
+// Calculeaza noua pozitie a nodului perturbat, pastrandu-l in interiorul canvas-ului
+function targetFor(from) {
+  const { angle, mag } = A.plan;
+  const m = A.r * 1.5;
+  for (const a of [angle, angle + Math.PI]) {
+    const to = { x: from.x + Math.cos(a) * mag, y: from.y + Math.sin(a) * mag };
+    if (to.x >= m && to.x <= A.w - m && to.y >= m && to.y <= A.h - m) return to;
+  }
+  return {
+    x: clamp(from.x + Math.cos(angle) * mag, m, A.w - m),
+    y: clamp(from.y + Math.sin(angle) * mag, m, A.h - m),
+  };
+}
+
+// Declanseaza mutarea ultimului nod si salveaza timestamp-ul exact al perturbatiei
+function fire(k, p) {
+  const from = { ...A.nodesCur[k] };
+  const to = targetFor(from);
+  A.nodesCur[k] = to;
+  A.pertTime = p.t;
+  A.firedAtWall = performance.now();
+  A.fired = {
+    nodeIndex: k,
+    from,
+    to,
+    dx: to.x - from.x,
+    dy: to.y - from.y,
+    magnitude: Math.hypot(to.x - from.x, to.y - from.y),
+    triggerRadius: A.plan.trig,
+    cursorAtTrigger: { x: p.x, y: p.y },
+  };
+  A.cb.onPerturbation?.(A.fired, p.t);
+}
+
+function move(p) {
+  const prev = A.points[A.points.length - 1];
+
+  // FIX 1: ignora punctele duplicate sau cu timestamp intors (bug mobil la getCoalescedEvents)
+  if (p.t <= prev.t) return;
+
+  A.points.push(p);
+
+  // 1) Perturbatia: in Pasul 2, cand mai ramane 1 nod si cursorul intra in raza de declansare
+  if (A.step === 2 && !A.fired && A.order.length === 3) {
+    const k = [0, 1, 2, 3].find((j) => !A.order.includes(j));
+    if (distSeg(prev, p, A.nodesCur[k]) < A.plan.trig) fire(k, p);
+  }
+
+  // 2) Detectia atingerii nodurilor pe segmentul [prev, p]
+  for (let j = 0; j < 4; j++) {
+    if (!A.order.includes(j) && distSeg(prev, p, A.nodesCur[j]) <= A.hit) A.order.push(j);
+  }
+
+  // 3) Mai inregistreaza ~250ms dupa ultimul nod pentru a capta decelerarea/overshoot-ul
+  if (A.order.length === 4 && A.reachedAt == null) {
+    A.reachedAt = p.t;
+    A.finishTimer = setTimeout(finishStroke, 600);
+  }
+  if (A.reachedAt != null && p.t - A.reachedAt >= 250) finishStroke();
+
+  A.cb.onPoint?.(p, { state: getState() });
+}
+
+function finishStroke() {
+  clearTimeout(A.finishTimer);
+  A.finishTimer = 0;
+  if (!A.active) return;
+  A.active = false;
+
+  const complete = A.order.length === 4 && (A.step === 1 || A.fired);
+  if (!complete) {
+    A.msg =
+      A.order.length < 4
+        ? `Linia s-a intrerupt inainte de ultimul nod. Reincearca Pasul ${A.step}.`
+        : 'Perturbatia nu s-a declansat. Reincearca Pasul 2.';
+    Object.assign(A, { points: [], order: [], fired: null, pertTime: null, nodesCur: A.nodes.map((n) => ({ ...n })) });
+    emitState();
     return;
   }
 
-  const sx = w / (session.viewport?.width || w);
-  const sy = h / (session.viewport?.height || h);
-  const p1Pts = Array.isArray(session.pass1) ? session.pass1 : [];
-  const p2Pts = Array.isArray(session.pass2) ? session.pass2 : [];
+  A.passes[A.step] = A.points;
+  A.orders[A.step] = A.order.slice();
+  A.points = [];
+  A.step += 1;
 
-  // Straight-line geometric AI reference path.
-  const order = session.visitedOrder || session.nodes.map((n) => n.id);
-  const nodeMap = new Map(session.nodes.map((n) => [n.id, n]));
-  ctx.save();
-  ctx.setLineDash([6, 6]);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  order.forEach((id, idx) => {
-    const n = nodeMap.get(id);
-    if (!n) return;
-    const nx = (n.baseX ?? n.x) * sx;
-    const ny = (n.baseY ?? n.y) * sy;
-    if (idx === 0) ctx.moveTo(nx, ny);
-    else ctx.lineTo(nx, ny);
-  });
-  ctx.stroke();
-  ctx.restore();
-
-  const drawScaled = (pts, mode, fallbackCol) => {
-    if (!pts || pts.length < 2) return;
-    for (let i = 1; i < pts.length; i++) {
-      const a = pts[i - 1];
-      const b = pts[i];
-      const dt = Math.max(1, b.t - a.t);
-      const speed = (Math.hypot(b.x - a.x, b.y - a.y) / dt) * 1000;
-      let col = fallbackCol;
-      let lw = 2.6;
-      if (mode === 'velocity') {
-        const t = clamp(speed / 950, 0, 1);
-        col = `hsl(${210 - t * 185}, 88%, 58%)`;
-        lw = 2.8;
-      } else if (mode === 'pressure') {
-        const p = clamp(b.pressure ?? 0.5, 0, 1);
-        col = `hsl(${215 + p * 120}, 85%, 60%)`;
-        lw = 1.8 + p * 4.5;
-      }
-      ctx.strokeStyle = col;
-      ctx.lineWidth = lw;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(a.x * sx, a.y * sy);
-      ctx.lineTo(b.x * sx, b.y * sy);
-      ctx.stroke();
-    }
-  };
-
-  drawScaled(p1Pts, vizMode === 'overlay' ? 'solid' : vizMode, 'rgba(55, 142, 240, 0.72)');
-  drawScaled(p2Pts, vizMode === 'overlay' ? 'solid' : vizMode, analysis?.isHuman ? '#2d9d78' : '#e34850');
-
-  session.nodes.forEach((n) => {
-    ctx.fillStyle = '#2c2c2c';
-    ctx.strokeStyle = '#6e6e6e';
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.arc((n.baseX ?? n.x) * sx, (n.baseY ?? n.y) * sy, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  });
-
-  const p = session.shiftedNode;
-  if (p) {
-    ctx.save();
-    ctx.strokeStyle = '#e68619';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(p.oldX * sx, p.oldY * sy);
-    ctx.lineTo(p.newX * sx, p.newY * sy);
-    ctx.stroke();
-    ctx.fillStyle = '#e68619';
-    ctx.beginPath();
-    ctx.arc(p.newX * sx, p.newY * sy, 6, 0, Math.PI * 2);
-    ctx.fill();
-
-    const reflexRaw = analysis?.metrics?.perturbationReflex?.raw;
-    if (reflexRaw) {
-      const label = `Salt nod interior: ${reflexRaw}`;
-      ctx.font = '600 11px ui-monospace, monospace';
-      const tw = ctx.measureText(label).width + 14;
-      const bx = clamp(p.newX * sx - tw / 2, 8, w - tw - 8);
-      const by = clamp(p.newY * sy - 28, 8, h - 28);
-      ctx.fillStyle = 'rgba(29, 29, 29, 0.92)';
-      ctx.strokeStyle = '#e68619';
-      ctx.lineWidth = 1;
-      ctx.fillRect(bx, by, tw, 20);
-      ctx.strokeRect(bx, by, tw, 20);
-      ctx.fillStyle = '#f5f5f5';
-      ctx.fillText(label, bx + 7, by + 14);
-    }
-    ctx.restore();
+  if (A.step === 3) {
+    A.msg = 'Date capturate.';
+    A.telemetry = buildTelemetry();
+    emitState();
+    A.cb.onComplete?.(A.telemetry);
+  } else {
+    A.nodesCur = A.nodes.map((n) => ({ ...n }));
+    A.msg = 'Pasul 1 gata. Repeta: uneste din nou nodurile.';
+    emitState();
   }
 }
 
-// Plots ln(v) against ln(curvature) alongside the ideal -1/3 human reference slope.
-export function renderPowerLawChart(canvas, session, analysis) {
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(260, Math.floor(rect.width || 420));
-  const h = Math.max(180, Math.floor(rect.height || 200));
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = w * dpr;
-  canvas.height = h * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
+// Construieste payload-ul JSON trimis spre biometrics-engine.js (P1) / verify.js (P3)
+function buildTelemetry(label) {
+  const all = [...A.passes[1], ...A.passes[2]];
+  let lo = 1;
+  let hi = 0;
+  for (const p of all) {
+    if (p.pressure < lo) lo = p.pressure;
+    if (p.pressure > hi) hi = p.pressure;
+  }
+  return {
+    version: 1,
+    complete: A.step === 3,
+    label: label || undefined,
+    seed: A.seed,
+    canvas: { width: A.w, height: A.h, dpr: A.dpr },
+    nodes: A.nodes.map((n) => ({ ...n })),
+    nodesNorm: A.nodesNorm.map((n) => ({ ...n })),
+    order1: A.orders[1],
+    order2: A.orders[2],
+    perturbationTime: A.pertTime,
+    perturbation: A.fired,
+    pass1: A.passes[1],
+    pass2: A.passes[2],
+    meta: {
+      pointerTypes: [...new Set(all.map((p) => p.pointerType))],
+      pressureRange: all.length ? [lo, hi] : null,
+      coalescedPoints: A.stats.coalescedPoints,
+      plainPoints: A.stats.plainPoints,
+      synthetic: A.synthUsed,
+    },
+  };
+}
 
-  const p1 = Array.isArray(session?.pass1) ? session.pass1 : [];
-  const p2 = Array.isArray(session?.pass2) ? session.pass2 : [];
-  const pts = [];
+/* ───────────── Randare 2D (Heatmap, Noduri, HUD) ───────────── */
 
-  [p1, p2].forEach((arr) => {
-    for (let i = 2; i < arr.length - 2; i++) {
-      const a = arr[i - 2];
-      const b = arr[i];
-      const c = arr[i + 2];
-      const dt = Math.max(0.5, arr[i].t - arr[i - 1].t);
-      const v = (Math.hypot(arr[i].x - arr[i - 1].x, arr[i].y - arr[i - 1].y) / dt) * 1000;
-      const ab = Math.hypot(b.x - a.x, b.y - a.y);
-      const bc = Math.hypot(c.x - b.x, c.y - b.y);
-      const ac = Math.hypot(c.x - a.x, c.y - a.y);
-      const area2 = Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
-      const kappa = (ab * bc * ac) > 1e-4 ? (2 * area2) / (ab * bc * ac) : 0;
-      if (v > 20 && kappa >= 0.0008 && kappa <= 0.3) {
-        pts.push({ lnK: Math.log(kappa), lnV: Math.log(v) });
+function loop() {
+  if (!A) return;
+  draw();
+  A.raf = requestAnimationFrame(loop);
+}
+
+function draw() {
+  const c = A.ctx;
+  c.setTransform(A.dpr, 0, 0, A.dpr, 0, 0);
+  c.fillStyle = PALETTE.bg;
+  c.fillRect(0, 0, A.w, A.h);
+
+  if (A.xray && A.step === 3) {
+    drawXRay();
+  } else {
+    if (A.step >= 2) drawHeat(A.passes[1], A.step === 3 ? 0.35 : 0.2);
+    drawHeat(A.active ? A.points : A.step === 3 ? A.passes[2] : [], 1);
+  }
+  drawNodes();
+  drawHud();
+}
+
+// Harta termica: culoare = viteza (cyan lent -> magenta rapid), grosime = presiune
+function drawHeat(pts, alpha) {
+  if (pts.length < 2) return;
+  const c = A.ctx;
+  const sp = smoothSpeeds(pts);
+  let vMax = 0.3;
+  for (const v of sp) if (v > vMax) vMax = v;
+  const byPressure = pressureVaries(pts);
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+  for (let i = 1; i < pts.length; i++) {
+    const vn = clamp(sp[i] / vMax, 0, 1);
+    c.strokeStyle = `hsla(${190 + 140 * vn},100%,60%,${alpha})`;
+    c.lineWidth = byPressure ? 1.5 + 6 * clamp(pts[i].pressure, 0, 1) : 3.5;
+    c.beginPath();
+    c.moveTo(pts[i - 1].x, pts[i - 1].y);
+    c.lineTo(pts[i].x, pts[i].y);
+    c.stroke();
+  }
+}
+
+function drawNodes() {
+  const c = A.ctx;
+  const now = performance.now();
+  A.nodesCur.forEach((n, j) => {
+    const visited = A.step === 3 || (A.active && A.order.includes(j));
+    const color = visited ? PALETTE.magenta : PALETTE.cyan;
+    const pulse = !A.active && !visited ? 1 + 0.08 * Math.sin(now / 400 + j) : 1;
+    const g = c.createRadialGradient(n.x, n.y, 0, n.x, n.y, A.r * 2.4);
+    g.addColorStop(0, color + '66');
+    g.addColorStop(1, color + '00');
+    c.fillStyle = g;
+    c.beginPath();
+    c.arc(n.x, n.y, A.r * 2.4, 0, TAU);
+    c.fill();
+    c.strokeStyle = color;
+    c.lineWidth = 2;
+    c.beginPath();
+    c.arc(n.x, n.y, A.r * pulse, 0, TAU);
+    c.stroke();
+    c.fillStyle = color;
+    c.beginPath();
+    c.arc(n.x, n.y, A.r * 0.3, 0, TAU);
+    c.fill();
+
+    // Efect vizual de unda la momentul declansarii perturbatiei
+    if (A.fired && A.fired.nodeIndex === j) {
+      const age = now - A.firedAtWall;
+      if (age < 500) {
+        c.strokeStyle = `rgba(255,255,255,${1 - age / 500})`;
+        c.beginPath();
+        c.arc(n.x, n.y, A.r * (1 + age / 200), 0, TAU);
+        c.stroke();
       }
     }
   });
+}
 
-  if (pts.length < 4) {
-    ctx.fillStyle = '#909090';
-    ctx.font = '12px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Graficul Log-Log (Legea 2/3) apare după finalizarea sesiunii.', w / 2, h / 2);
-    return;
+function drawHud() {
+  if (!A.hud) return;
+  const c = A.ctx;
+  c.font = '13px system-ui, sans-serif';
+  c.textBaseline = 'top';
+  c.textAlign = 'left';
+  c.fillStyle = 'rgba(230,240,255,0.85)';
+  const maxW = A.w - 110;
+  let line = '';
+  let y = 10;
+  for (const word of A.msg.split(' ')) {
+    const test = line ? `${line} ${word}` : word;
+    if (c.measureText(test).width > maxW && line) {
+      c.fillText(line, 12, y);
+      y += 17;
+      line = word;
+    } else line = test;
+  }
+  c.fillText(line, 12, y);
+  c.textAlign = 'right';
+  c.fillStyle = PALETTE.orange;
+  c.fillText(A.step === 3 ? 'Rezultat' : `Pasul ${A.step}/2`, A.w - 12, 10);
+}
+
+/* ───────────── Modul X-Ray (suprapunere + grafice viteza/presiune) ───────────── */
+
+function polyline(pts, color, width) {
+  if (pts.length < 2) return;
+  const c = A.ctx;
+  c.strokeStyle = color;
+  c.lineWidth = width;
+  c.lineJoin = 'round';
+  c.beginPath();
+  pts.forEach((p, i) => (i ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y)));
+  c.stroke();
+}
+
+function drawXRay() {
+  const c = A.ctx;
+  // Linii punctate = traiectoria geometrica ideala (umbra AI)
+  c.save();
+  c.setLineDash([6, 6]);
+  polyline(A.orders[1].map((j) => A.nodes[j]), 'rgba(255,255,255,0.22)', 1.5);
+  polyline(A.orders[2].map((j) => A.nodesCur[j]), 'rgba(255,255,255,0.5)', 1.5);
+  c.restore();
+  // Traseele reale suprapuse
+  polyline(A.passes[1], 'rgba(34,211,238,0.85)', 2);
+  polyline(A.passes[2], 'rgba(255,45,149,0.85)', 2);
+  drawGraph();
+}
+
+function drawGraph() {
+  const c = A.ctx;
+  const gh = Math.min(150, A.h * 0.26);
+  const gx = 12;
+  const gy = A.h - gh - 10;
+  const gw = A.w - 24;
+  c.fillStyle = 'rgba(255,255,255,0.05)';
+  c.fillRect(gx, gy, gw, gh);
+
+  const [p1, p2] = [A.passes[1], A.passes[2]];
+  const dur = (p) => p[p.length - 1].t - p[0].t || 1;
+  const tMax = Math.max(dur(p1), dur(p2));
+  const s1 = smoothSpeeds(p1);
+  const s2 = smoothSpeeds(p2);
+  const vMax = Math.max(0.3, ...s1, ...s2);
+
+  const plot = (pts, vals, color, norm) => {
+    c.strokeStyle = color;
+    c.lineWidth = 1.5;
+    c.beginPath();
+    pts.forEach((p, i) => {
+      const x = gx + ((p.t - pts[0].t) / tMax) * gw;
+      const y = gy + gh - 6 - clamp(vals[i] / norm, 0, 1) * (gh - 14);
+      i ? c.lineTo(x, y) : c.moveTo(x, y);
+    });
+    c.stroke();
+  };
+
+  plot(p1, s1, PALETTE.cyan, vMax);
+  plot(p2, s2, PALETTE.magenta, vMax);
+  if (pressureVaries(p2)) plot(p2, p2.map((p) => p.pressure), PALETTE.orange, 1);
+
+  // Linia verticala marcheaza momentul exact al perturbatiei
+  if (A.pertTime != null) {
+    const x = gx + ((A.pertTime - p2[0].t) / tMax) * gw;
+    c.save();
+    c.setLineDash([4, 4]);
+    c.strokeStyle = 'rgba(255,255,255,0.7)';
+    c.beginPath();
+    c.moveTo(x, gy);
+    c.lineTo(x, gy + gh);
+    c.stroke();
+    c.restore();
   }
 
-  const xs = pts.map((p) => p.lnK);
-  const ys = pts.map((p) => p.lnV);
-  const mx = xs.reduce((s, v) => s + v, 0) / xs.length;
-  const my = ys.reduce((s, v) => s + v, 0) / ys.length;
-  let num = 0;
-  let den = 0;
-  for (let i = 0; i < xs.length; i++) {
-    num += (xs[i] - mx) * (ys[i] - my);
-    den += (xs[i] - mx) ** 2;
-  }
-  const slope = den > 1e-9 ? num / den : 0;
-  const intercept = my - slope * mx;
-  const beta = -slope;
-
-  const pad = { l: 40, r: 16, t: 18, b: 28 };
-  const minX = Math.min(...xs) - 0.3;
-  const maxX = Math.max(...xs) + 0.3;
-  const minY = Math.min(...ys) - 0.3;
-  const maxY = Math.max(...ys) + 0.3;
-  const mapX = (x) => pad.l + ((x - minX) / (maxX - minX || 1)) * (w - pad.l - pad.r);
-  const mapY = (y) => h - pad.b - ((y - minY) / (maxY - minY || 1)) * (h - pad.t - pad.b);
-
-  ctx.strokeStyle = '#464646';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(pad.l, pad.t);
-  ctx.lineTo(pad.l, h - pad.b);
-  ctx.lineTo(w - pad.r, h - pad.b);
-  ctx.stroke();
-
-  ctx.fillStyle = 'rgba(55, 142, 240, 0.72)';
-  pts.forEach((p) => {
-    ctx.beginPath();
-    ctx.arc(mapX(p.lnK), mapY(p.lnV), 2.5, 0, Math.PI * 2);
-    ctx.fill();
-  });
-
-  ctx.strokeStyle = analysis?.isHuman ? '#2d9d78' : '#e34850';
-  ctx.lineWidth = 2.2;
-  ctx.beginPath();
-  ctx.moveTo(mapX(minX), mapY(intercept + slope * minX));
-  ctx.lineTo(mapX(maxX), mapY(intercept + slope * maxX));
-  ctx.stroke();
-
-  ctx.save();
-  ctx.setLineDash([4, 4]);
-  ctx.strokeStyle = 'rgba(230, 134, 25, 0.8)';
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  ctx.moveTo(mapX(minX), mapY(my - 0.333 * (minX - mx)));
-  ctx.lineTo(mapX(maxX), mapY(my - 0.333 * (maxX - mx)));
-  ctx.stroke();
-  ctx.restore();
-
-  ctx.fillStyle = '#b3b3b3';
-  ctx.font = '11px ui-monospace, monospace';
-  ctx.fillText('ln(v)', 6, pad.t + 8);
-  ctx.fillText('ln(κ) — curbură', w - 108, h - 8);
-  ctx.fillStyle = '#e68619';
-  const p1Raw = analysis?.metrics?.twoThirdsLaw?.raw || '';
-  ctx.fillText(`Țintă β=0.33 | β=${beta.toFixed(2)} (${p1Raw})`, pad.l + 6, 13);
+  c.font = '11px system-ui, sans-serif';
+  c.textAlign = 'left';
+  c.textBaseline = 'top';
+  c.fillStyle = 'rgba(230,240,255,0.7)';
+  c.fillText('viteza: pasul 1 (cyan), pasul 2 (magenta) · presiune (portocaliu) · linie alba = perturbatie', gx + 6, gy + 4, gw - 12);
 }
