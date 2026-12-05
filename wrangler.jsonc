@@ -1,11 +1,19 @@
 {
-  "name": "signum",
-  "main": "src/worker.js",
+  "name": "signum-gateway",
+  "main": "services/gateway/worker.js",
   "compatibility_date": "2026-01-01",
   "workers_dev": true,
+  "vars": {
+    "ENVIRONMENT": "demo"
+  },
   "assets": {
-    "directory": ".",
+    "directory": "./public",
     "binding": "ASSETS",
     "run_worker_first": ["/api/*"]
-  }
+  },
+  "services": [
+    { "binding": "CHALLENGE_SVC", "service": "signum-challenge-svc" },
+    { "binding": "BIOMETRICS_SVC", "service": "signum-biometrics-svc" },
+    { "binding": "TOKEN_SVC", "service": "signum-token-svc" }
+  ]
 }

@@ -3,7 +3,10 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "test": "node test-biometrics.js"
+    "test": "node test-biometrics.js",
+    "dev": "npx --yes wrangler@4 dev -c wrangler.jsonc -c services/challenge/wrangler.jsonc -c services/biometrics/wrangler.jsonc -c services/token/wrangler.jsonc",
+    "deploy:services": "npx --yes wrangler@4 deploy -c services/challenge/wrangler.jsonc && npx --yes wrangler@4 deploy -c services/biometrics/wrangler.jsonc && npx --yes wrangler@4 deploy -c services/token/wrangler.jsonc",
+    "deploy": "npm run deploy:services && npx --yes wrangler@4 deploy -c wrangler.jsonc"
   },
   "devDependencies": {
     "playwright": "^1.65.2"

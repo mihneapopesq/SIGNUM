@@ -11,12 +11,12 @@ import {
   playSyntheticStroke
 } from './canvas-arena.js';
 import { generateBotPass } from './bot-attacker.js';
-import { analyzeSession } from './biometrics-engine.js';
 
 const AUDIT_STORAGE_KEY = 'signum_2080_audit_log_v1';
 
 const appState = {
   challenge: null,
+  challengeConsumed: false,
   offlineMode: false,
   runningBotLevel: null,
   lastSession: null,
@@ -63,9 +63,11 @@ async function fetchChallenge() {
     clearTimeout(timer);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    appState.challengeConsumed = false;
     setEdgeIndicator(false, data.edgeRegion);
     return data;
   } catch {
+    appState.challengeConsumed = false;
     setEdgeIndicator(true);
     return createLocalFallbackChallenge();
   }
@@ -101,11 +103,12 @@ function adaptTelemetryForP1(telemetry) {
 
 async function submitForVerification(p1Payload) {
   appState.lastSession = p1Payload;
+  appState.challengeConsumed = true;
   let result;
 
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const timer = setTimeout(() => ctrl.abort(), 5000);
     const res = await fetch('/api/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -113,19 +116,28 @@ async function submitForVerification(p1Payload) {
       signal: ctrl.signal
     });
     clearTimeout(timer);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     result = await res.json();
-    setEdgeIndicator(false, result.edgeColo);
+    if (!res.ok) {
+      result = {
+        verdict: 'BOT',
+        isHuman: false,
+        overallScore: 0,
+        error: result.error || `Eroare server (HTTP ${res.status})`,
+        metrics: {},
+        verifiedBy: 'gateway-rejected'
+      };
+    } else {
+      setEdgeIndicator(false, result.edgeColo);
+    }
   } catch {
     setEdgeIndicator(true);
-    const localAnalysis = analyzeSession(p1Payload);
-    const passed = localAnalysis.isHuman || localAnalysis.verdict === 'HUMAN';
     result = {
-      ...localAnalysis,
-      token: passed ? `pohi_2080_offline_demo_${Date.now().toString(36)}` : null,
-      tokenExpiresAt: passed ? Date.now() + 60000 : null,
-      verifiedBy: 'local-offline-fallback',
-      verifiedAt: new Date().toISOString()
+      verdict: 'BOT',
+      isHuman: false,
+      overallScore: 0,
+      error: 'Conexiune eșuată la Cloudflare Edge (fail-closed — analiza locală este dezactivată).',
+      metrics: {},
+      verifiedBy: 'offline-blocked'
     };
   }
 
@@ -575,18 +587,29 @@ function buildArenaConfig(challenge) {
   };
 }
 
+async function ensureFreshChallenge(forceNew = false) {
+  const ch = appState.challenge;
+  const expired = Boolean(ch?.expiresAt && Date.now() >= ch.expiresAt - 5000);
+  const needsNew = forceNew || !ch || !ch.challengeToken || appState.challengeConsumed || expired;
+  if (needsNew) {
+    appState.challenge = await fetchChallenge();
+    resetArena(buildArenaConfig(appState.challenge));
+  } else {
+    resetArena();
+  }
+}
+
 async function startFreshChallenge() {
   document.getElementById('verdictBanner').className = 'verdict-banner';
   appState.runningBotLevel = null;
-  appState.challenge = await fetchChallenge();
-  resetArena(buildArenaConfig(appState.challenge));
+  await ensureFreshChallenge(true);
   updateStepUI(1, false);
 }
 
 async function runBotSimulation(level) {
   document.getElementById('verdictBanner').className = 'verdict-banner';
   appState.runningBotLevel = level;
-  resetArena();
+  await ensureFreshChallenge(false);
   updateStepUI(1, true);
 
   const info = getNodes();
@@ -631,15 +654,17 @@ async function init() {
   });
 
   document.getElementById('btnOpenXrayFromVerdict').addEventListener('click', () => switchTab('xray'));
-  document.getElementById('btnRetryFromVerdict').addEventListener('click', () => {
+  document.getElementById('btnRetryFromVerdict').addEventListener('click', async () => {
     document.getElementById('verdictBanner').className = 'verdict-banner';
     appState.runningBotLevel = null;
-    resetArena();
+    await ensureFreshChallenge(false);
+    updateStepUI(1, false);
   });
-  document.getElementById('btnReset').addEventListener('click', () => {
+  document.getElementById('btnReset').addEventListener('click', async () => {
     document.getElementById('verdictBanner').className = 'verdict-banner';
     appState.runningBotLevel = null;
-    resetArena();
+    await ensureFreshChallenge(false);
+    updateStepUI(1, false);
   });
   document.getElementById('btnNewChallenge').addEventListener('click', startFreshChallenge);
 
@@ -710,6 +735,7 @@ async function init() {
 
   window.Signum = {
     verifyIntent: () => new Promise((resolve) => {
+      appState.lastResult = null;
       switchTab('verify');
       startFreshChallenge();
       const poll = setInterval(() => {

@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { analyzeSession } from "./src/biometrics-engine.js";
+import { analyzeSession } from "./services/biometrics/biometrics-engine.js";
 
 const nodes = [
   { id: 1, x: 100, y: 100 },
