@@ -5,7 +5,7 @@
 // Levels:
 //  1 (Deterministic): linear segments, constant speed, fixed 16.67ms clock, instant redirect
 //  2 (Stochastic): bell-curve speed + uniform Math.random() white noise + 200ms sleep freeze
-//  3 (Parametric Curve): smooth Bezier arc + bell speed profile, fixed timer, instant DOM redirect
+//  3 (Adversarial): curved arc + 2/3 slowdown + micro-tremor + simulated inertia (~160ms)
 
 export function generateBotPass(level, nodes, passNum, pertPreview = null, tStart = 1000) {
   const lvl = Number(level) || 1;
@@ -46,7 +46,7 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
 
           const target = pertPreview.to;
 
-          if (lvl === 1 || lvl === 3) {
+          if (lvl === 1) {
             // Reads the updated node coordinates from the DOM and redirects immediately (< 5ms).
             const midX = trigPt.x + (target.x - pB.x) * 0.85 + (target.x - trigPt.x) * 0.25;
             const midY = trigPt.y + (target.y - pB.y) * 0.85 + (target.y - trigPt.y) * 0.25;
@@ -63,11 +63,36 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
             }
             for (let k = 1; k <= 8; k++) {
               const w = k / 8;
-              const s = lvl === 3 ? (0.5 - 0.5 * Math.cos(Math.PI * w)) : w;
               t += 16.67;
               points.push({
-                x: midX + (target.x - midX) * s,
-                y: midY + (target.y - midY) * s,
+                x: midX + (target.x - midX) * w,
+                y: midY + (target.y - midY) * w,
+                t,
+                pressure: 0.5,
+                pointerType: 'mouse'
+              });
+            }
+          } else if (lvl === 3) {
+            // Level 3: ~160ms inertia on old heading, then smooth curve to the shifted target.
+            const driftEnd = { x: trigPt.x + ux * 22, y: trigPt.y + uy * 22 };
+            for (let k = 1; k <= 10; k++) {
+              const w = k / 10;
+              t += 14 + Math.random() * 4;
+              points.push({
+                x: trigPt.x + (driftEnd.x - trigPt.x) * (1 - (1 - w) ** 2),
+                y: trigPt.y + (driftEnd.y - trigPt.y) * (1 - (1 - w) ** 2),
+                t,
+                pressure: 0.5,
+                pointerType: 'mouse'
+              });
+            }
+            for (let k = 1; k <= 12; k++) {
+              const w = k / 12;
+              const s = w * w * (3 - 2 * w);
+              t += 13 + Math.random() * 5;
+              points.push({
+                x: driftEnd.x + (target.x - driftEnd.x) * s,
+                y: driftEnd.y + (target.y - driftEnd.y) * s,
                 t,
                 pressure: 0.5,
                 pointerType: 'mouse'
@@ -120,13 +145,14 @@ export function generateBotPass(level, nodes, passNum, pertPreview = null, tStar
           pointerType: 'mouse'
         });
       } else {
-        // Level 3: symmetric parametric curve + smooth bell speed, fixed 16.67ms clock, zero tremor.
+        // Level 3: curved arc + slowdown near turns (2/3 law) + subtle micro-tremor.
         const ease = 0.5 - 0.5 * Math.cos(Math.PI * u);
         const arc = Math.sin(Math.PI * ease) * arcAmp;
-        t += 16.67;
+        const tremor = Math.sin(u * Math.PI * 5 + seg) * 1.1;
+        t += 13 + 6 * Math.abs(Math.cos(Math.PI * u)) + Math.random() * 3;
         points.push({
-          x: pA.x + (pB.x - pA.x) * ease + nx * arc,
-          y: pA.y + (pB.y - pA.y) * ease + ny * arc,
+          x: pA.x + (pB.x - pA.x) * ease + nx * (arc + tremor),
+          y: pA.y + (pB.y - pA.y) * ease + ny * (arc + tremor),
           t,
           pressure: 0.5,
           pointerType: 'mouse'

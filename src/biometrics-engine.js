@@ -76,15 +76,8 @@ function extractKinematics(points) {
     const angle = Math.atan2(dy, dx);
 
     samples.push({
-      x: p1.x,
-      y: p1.y,
-      t: p1.t,
-      dt,
-      dist,
-      v,
-      vx: dx / dt,
-      vy: dy / dt,
-      angle,
+      x: p1.x, y: p1.y, t: p1.t, dt, dist, v,
+      vx: dx / dt, vy: dy / dt, angle,
       pressure: p1.pressure ?? 0.5
     });
   }
@@ -94,13 +87,18 @@ function extractKinematics(points) {
     const s1 = samples[i];
     s1.a = (s1.v - s0.v) / s1.dt;
 
-    let dAngle = s1.angle - s0.angle;
-    while (dAngle > Math.PI) dAngle -= 2 * Math.PI;
-    while (dAngle < -Math.PI) dAngle += 2 * Math.PI;
-
-    s1.omega = Math.abs(dAngle) / s1.dt;
-    s1.curvature = s1.dist > 0.2 ? Math.abs(dAngle) / s1.dist : 0;
-    s1.radius = s1.curvature > 0.0001 ? Math.min(1 / s1.curvature, 2000) : 2000;
+    // Curbura Menger pe fereastra (i-2, i, i+2) — rezista la cuantizarea în pixeli
+    if (i >= 2 && i < samples.length - 2) {
+      const a = samples[i - 2], b = samples[i], c = samples[i + 2];
+      const ab = Math.hypot(b.x - a.x, b.y - a.y);
+      const bc = Math.hypot(c.x - b.x, c.y - b.y);
+      const ac = Math.hypot(c.x - a.x, c.y - a.y);
+      const area2 = Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+      s1.curvature = (ab * bc * ac) > 1e-4 ? (2 * area2) / (ab * bc * ac) : 0;
+    } else {
+      s1.curvature = 0;
+    }
+    s1.radius = s1.curvature > 0.0005 ? Math.min(1 / s1.curvature, 2000) : 2000;
   }
 
   for (let i = 2; i < samples.length; i++) {
@@ -230,89 +228,59 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
 
   const t0 = shiftedNode.perturbationTime;
   const postPoints = kin2.filter(s => s.t >= t0);
+  if (postPoints.length < 4) return { score: 25, passed: false, raw: "too fast" };
 
-  if (postPoints.length < 4) {
-    return { score: 25, passed: false, raw: "too fast" };
-  }
-
-  // 1. Detectăm înghețarea artificială (sleep() injectat de bot)
-  // Verificăm DOAR înainte să atingă ținta nouă (ca oprirea naturală a omului pe nod să nu fie fals-pozitiv!)
+  // 1. Înghețare artificială (sleep) doar înainte de atingerea noii ținte
   const preArrivalPoints = [];
   for (const s of postPoints) {
     if (Math.hypot(s.x - shiftedNode.newX, s.y - shiftedNode.newY) < 34) break;
     if (s.t - t0 <= 320) preArrivalPoints.push(s);
   }
-  const freezeDuration = preArrivalPoints
-    .filter(s => s.v < 0.012)
-    .reduce((acc, s) => acc + s.dt, 0);
-  if (freezeDuration > 130) {
+  const freezeDuration = preArrivalPoints.filter(s => s.v < 0.012).reduce((acc, s) => acc + s.dt, 0);
+  if (freezeDuration > 160) {
     return { score: 22, passed: false, raw: `artificial freeze (${Math.round(freezeDuration)}ms)` };
   }
 
-  // 2. Verificăm dacă utilizatorul a ajuns în raza noii ținte (45px)
-  const reachedNewTarget = postPoints.some(
-    s => Math.hypot(s.x - shiftedNode.newX, s.y - shiftedNode.newY) < 45
-  );
-  if (!reachedNewTarget) {
-    return { score: 20, passed: false, raw: "target missed" };
-  }
+  // 2. Verificare atingere țintă nouă
+  const reachedNewTarget = postPoints.some(s => Math.hypot(s.x - shiftedNode.newX, s.y - shiftedNode.newY) < 45);
+  if (!reachedNewTarget) return { score: 20, passed: false, raw: "target missed" };
 
-  // Direcția medie a mișcării chiar ÎNAINTE de perturbație
+  // Vectorul unitar al saltului (old -> new) și proiecția vitezei de dinainte de t0
+  const shX = shiftedNode.newX - shiftedNode.oldX;
+  const shY = shiftedNode.newY - shiftedNode.oldY;
+  const shMag = Math.hypot(shX, shY) || 1;
+  const suX = shX / shMag, suY = shY / shMag;
+
   const prePoints = kin2.filter(s => s.t < t0 && s.t >= t0 - 120);
-  const preVx = prePoints.length > 0 ? mean(prePoints.map(p => p.vx)) : 0;
-  const preVy = prePoints.length > 0 ? mean(prePoints.map(p => p.vy)) : 0;
-  const preMag = Math.hypot(preVx, preVy) || 1;
+  const preProj = prePoints.length > 0 ? mean(prePoints.map(p => p.vx * suX + p.vy * suY)) : 0;
 
-  // 3. Detectăm momentul real al virajului spre noua țintă
+  // 3. Momentul real al virajului: creștere clară a vitezei pe direcția saltului
   let reactionLatency = null;
-  let fastTurnStreak = 0;
-  let fastCandidate = null;
+  let streak = 0;
+  let candidate = null;
 
   for (let i = 1; i < postPoints.length; i++) {
-    const prev = postPoints[i - 1];
     const curr = postPoints[i];
-    const elapsed = prev.t - t0;
-
-    const stepX = curr.x - prev.x;
-    const stepY = curr.y - prev.y;
-    const stepMag = Math.hypot(stepX, stepY);
-    if (stepMag < 0.4) continue;
-
-    const dNewPrev = Math.hypot(prev.x - shiftedNode.newX, prev.y - shiftedNode.newY);
+    const elapsed = curr.t - t0;
+    const proj = curr.vx * suX + curr.vy * suY;
+    const dNewPrev = Math.hypot(postPoints[i - 1].x - shiftedNode.newX, postPoints[i - 1].y - shiftedNode.newY);
     const dNewCurr = Math.hypot(curr.x - shiftedNode.newX, curr.y - shiftedNode.newY);
-    const dOldPrev = Math.hypot(prev.x - shiftedNode.oldX, prev.y - shiftedNode.oldY);
-    const dOldCurr = Math.hypot(curr.x - shiftedNode.oldX, curr.y - shiftedNode.oldY);
 
-    const cosChange = prePoints.length > 0
-      ? (stepX * preVx + stepY * preVy) / (stepMag * preMag)
-      : 0;
-
-    const turnedTowardNew = (cosChange < 0.88 || dOldCurr > dOldPrev + 0.3) && dNewCurr < dNewPrev - 0.3;
-
-    if (turnedTowardNew) {
-      if (elapsed < 75) {
-        // Sub 75ms cerem 2 pași consecutivi (prinde botul instant, ignoră tremorul izolat)
-        if (fastTurnStreak === 0) fastCandidate = elapsed;
-        fastTurnStreak++;
-        if (fastTurnStreak >= 2) {
-          reactionLatency = fastCandidate;
-          break;
-        }
-      } else {
-        // Peste 75ms un viraj clar spre noua țintă confirmă reacția umană
-        reactionLatency = elapsed;
+    if (proj > preProj + 0.08 && dNewCurr < dNewPrev - 0.3) {
+      if (streak === 0) candidate = elapsed;
+      streak++;
+      if (streak >= 2 || elapsed >= 75) {
+        reactionLatency = candidate;
         break;
       }
     } else {
-      fastTurnStreak = 0;
+      streak = 0;
     }
   }
 
-  if (reactionLatency === null) {
-    return { score: 25, passed: false, raw: "no reaction detected" };
-  }
+  if (reactionLatency === null) return { score: 25, passed: false, raw: "no reaction detected" };
 
-  // 4. Verificăm overshoot-ul (inerția spre vechea poziție în primele 140ms)
+  // 4. Overshoot (inerție spre vechea poziție în primele 140ms)
   const earlySamples = postPoints.filter(s => s.t - t0 <= 140);
   let hasOvershoot = false;
   if (earlySamples.length >= 2) {
@@ -322,17 +290,11 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
   }
 
   let score = 0;
-  if (reactionLatency < 55 && !hasOvershoot) {
-    score = 12; // Bot care citește coordonatele noi instantaneu fără inerție
-  } else if (reactionLatency < 55 && hasOvershoot) {
-    score = 22; // Pivot suspect sub 55ms
-  } else if (reactionLatency >= 55 && reactionLatency <= 700) {
-    score = hasOvershoot ? 95 : 82;
-  } else if (reactionLatency > 700 && reactionLatency <= 1050) {
-    score = 72;
-  } else {
-    score = 45;
-  }
+  if (reactionLatency < 55 && !hasOvershoot) score = 12;      // Bot instant fără inerție
+  else if (reactionLatency < 55 && hasOvershoot) score = 42;  // Ambiguu -> intră în RETRY, nu BOT
+  else if (reactionLatency <= 700) score = hasOvershoot ? 95 : 82;
+  else if (reactionLatency <= 1050) score = 72;
+  else score = 45;
 
   return {
     score,
