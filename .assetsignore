@@ -1,0 +1,13 @@
+.git
+.github
+.gitignore
+.assetsignore
+.dev.vars
+wrangler.jsonc
+README.md
+CONTRACT.md
+package.json
+test-biometrics.js
+fixtures
+node_modules
+src/worker.js
