@@ -1,0 +1,45 @@
+{
+  "sessionHash": "demo_human_01",
+  "nodes": [
+    { "id": 1, "x": 100, "y": 100 },
+    { "id": 2, "x": 300, "y": 100 },
+    { "id": 3, "x": 300, "y": 300 },
+    { "id": 4, "x": 100, "y": 300 }
+  ],
+  "shiftedNode": {
+    "id": 4,
+    "oldX": 100,
+    "oldY": 300,
+    "newX": 140,
+    "newY": 280,
+    "perturbationTime": 1500
+  },
+  "pass1": [
+    { "x": 100, "y": 100, "t": 100, "pressure": 0.25, "pointerType": "pen" },
+    { "x": 135, "y": 94,  "t": 145, "pressure": 0.42, "pointerType": "pen" },
+    { "x": 195, "y": 89,  "t": 198, "pressure": 0.58, "pointerType": "pen" },
+    { "x": 265, "y": 95,  "t": 260, "pressure": 0.51, "pointerType": "pen" },
+    { "x": 300, "y": 100, "t": 335, "pressure": 0.35, "pointerType": "pen" },
+    { "x": 308, "y": 165, "t": 410, "pressure": 0.62, "pointerType": "pen" },
+    { "x": 305, "y": 245, "t": 485, "pressure": 0.68, "pointerType": "pen" },
+    { "x": 300, "y": 300, "t": 570, "pressure": 0.40, "pointerType": "pen" },
+    { "x": 220, "y": 307, "t": 655, "pressure": 0.55, "pointerType": "pen" },
+    { "x": 145, "y": 304, "t": 740, "pressure": 0.48, "pointerType": "pen" },
+    { "x": 100, "y": 300, "t": 835, "pressure": 0.22, "pointerType": "pen" }
+  ],
+  "pass2": [
+    { "x": 101, "y": 102, "t": 1000, "pressure": 0.28, "pointerType": "pen" },
+    { "x": 140, "y": 95,  "t": 1052, "pressure": 0.45, "pointerType": "pen" },
+    { "x": 210, "y": 91,  "t": 1110, "pressure": 0.61, "pointerType": "pen" },
+    { "x": 300, "y": 101, "t": 1195, "pressure": 0.38, "pointerType": "pen" },
+    { "x": 306, "y": 180, "t": 1280, "pressure": 0.65, "pointerType": "pen" },
+    { "x": 301, "y": 299, "t": 1385, "pressure": 0.41, "pointerType": "pen" },
+    { "x": 215, "y": 305, "t": 1470, "pressure": 0.54, "pointerType": "pen" },
+    { "x": 175, "y": 303, "t": 1525, "pressure": 0.59, "pointerType": "pen" },
+    { "x": 135, "y": 301, "t": 1590, "pressure": 0.66, "pointerType": "pen" },
+    { "x": 115, "y": 299, "t": 1665, "pressure": 0.72, "pointerType": "pen" },
+    { "x": 122, "y": 291, "t": 1730, "pressure": 0.64, "pointerType": "pen" },
+    { "x": 132, "y": 284, "t": 1795, "pressure": 0.50, "pointerType": "pen" },
+    { "x": 140, "y": 280, "t": 1860, "pressure": 0.31, "pointerType": "pen" }
+  ]
+}

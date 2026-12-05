@@ -1,0 +1,8 @@
+{
+  "name": "signum-2080-biometrics",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "test": "node test-biometrics.js"
+  }
+}

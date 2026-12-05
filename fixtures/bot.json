@@ -1,0 +1,45 @@
+{
+  "sessionHash": "demo_bot_01",
+  "nodes": [
+    { "id": 1, "x": 100, "y": 100 },
+    { "id": 2, "x": 300, "y": 100 },
+    { "id": 3, "x": 300, "y": 300 },
+    { "id": 4, "x": 100, "y": 300 }
+  ],
+  "shiftedNode": {
+    "id": 4,
+    "oldX": 100,
+    "oldY": 300,
+    "newX": 140,
+    "newY": 280,
+    "perturbationTime": 1500
+  },
+  "pass1": [
+    { "x": 100, "y": 100, "t": 100.0, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 150, "y": 100, "t": 116.6, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 200, "y": 100, "t": 133.2, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 250, "y": 100, "t": 149.8, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 300, "y": 100, "t": 166.4, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 300, "y": 150, "t": 183.0, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 300, "y": 200, "t": 199.6, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 300, "y": 250, "t": 216.2, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 300, "y": 300, "t": 232.8, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 250, "y": 300, "t": 249.4, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 200, "y": 300, "t": 266.0, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 150, "y": 300, "t": 282.6, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 100, "y": 300, "t": 299.2, "pressure": 0.5, "pointerType": "bot" }
+  ],
+  "pass2": [
+    { "x": 100, "y": 100, "t": 1350.6, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 200, "y": 100, "t": 1367.2, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 300, "y": 100, "t": 1383.8, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 300, "y": 200, "t": 1400.4, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 300, "y": 300, "t": 1417.0, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 250, "y": 300, "t": 1433.6, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 200, "y": 300, "t": 1450.2, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 180, "y": 300, "t": 1483.4, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 166, "y": 293, "t": 1516.6, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 153, "y": 286, "t": 1533.2, "pressure": 0.5, "pointerType": "bot" },
+    { "x": 140, "y": 280, "t": 1549.8, "pressure": 0.5, "pointerType": "bot" }
+  ]
+}
