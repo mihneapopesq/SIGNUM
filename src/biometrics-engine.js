@@ -20,7 +20,7 @@ export function analyzeSession(payload) {
   const jerk = evaluateJerkAndTremor(kin1, kin2);
   const pressure = evaluatePressure(pass1, pass2);
   const reflex = evaluatePerturbationReflex(pass2, kin2, shiftedNode);
-  const invariance = evaluateInvarianceAndPolling(kin1, kin2);
+  const invariance = evaluateInvarianceAndPolling(kin1, kin2, shiftedNode);
 
   // 3. Ponderare dinamică în funcție de senzor (Mouse/iOS vs Wacom Pen)
   const weights = pressure.active
@@ -36,18 +36,23 @@ export function analyzeSession(payload) {
     invariance.score * weights.invariance
   );
 
-  // Penalizare compusă pentru boți parametrici cu traseu prea neted și timp prea regulat
+  // Penalizare compusă pentru boți parametrici (traseu prea neted + ceas regulat)
   const dtsAll = [...kin1, ...kin2].map(s => s.dt).filter(dt => dt > 1 && dt < 80);
   const dtIqrAll = dtsAll.length >= 4 ? quantile(dtsAll, 0.75) - quantile(dtsAll, 0.25) : 0;
   if (jerk.score <= 35 && dtIqrAll < 0.5) {
-    overallScore = Math.max(0, overallScore - 16);
+    overallScore = Math.max(0, overallScore - 22);
+  }
+
+  // Penalizare dură pentru clonare geometrică pre-perturbație (Pas 1 ≈ Pas 2 la indigo)
+  if (invariance.cloned) {
+    overallScore = Math.min(Math.max(0, overallScore - 25), 48);
   }
 
   // Praguri de decizie (include zona tampon RETRY pentru cazuri ambigue)
   let verdict = "BOT";
-  if (overallScore >= 70 && reflex.score >= 45) {
+  if (overallScore >= 70 && reflex.score >= 45 && !invariance.cloned) {
     verdict = "HUMAN";
-  } else if (overallScore >= 52 && reflex.score >= 35) {
+  } else if (overallScore >= 52 && reflex.score >= 35 && !invariance.cloned) {
     verdict = "RETRY";
   }
 
@@ -301,7 +306,7 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
 
   let score = 0;
   if (reactionLatency < 55 && !hasOvershoot) score = 12;      // Bot instant fără inerție
-  else if (reactionLatency < 55 && hasOvershoot) score = 42;  // Ambiguu -> intră în RETRY, nu BOT
+  else if (reactionLatency < 55 && hasOvershoot) score = 62;  // Om rapid cu inerție reală
   else if (reactionLatency <= 700) score = hasOvershoot ? 95 : 82;
   else if (reactionLatency <= 1050) score = 72;
   else score = 45;
@@ -313,7 +318,7 @@ function evaluatePerturbationReflex(pass2, kin2, shiftedNode) {
   };
 }
 
-function evaluateInvarianceAndPolling(kin1, kin2) {
+function evaluateInvarianceAndPolling(kin1, kin2, shiftedNode) {
   const dts = [...kin1, ...kin2].map(s => s.dt).filter(dt => dt > 1 && dt < 80);
   const dtIqr = dts.length >= 4 ? quantile(dts, 0.75) - quantile(dts, 0.25) : 0;
 
@@ -323,17 +328,22 @@ function evaluateInvarianceAndPolling(kin1, kin2) {
   const v2 = mean(kin2.map(s => s.v));
   const speedRatio = Math.min(v1, v2) / Math.max(v1, v2, 0.001);
 
-  // Distanța geometrică medie între Pas 1 și Pas 2 (pe sufixul comun de puncte)
-  const n = Math.min(kin1.length, kin2.length);
-  let pathDiffSum = 0;
-  for (let i = 0; i < n; i++) {
-    pathDiffSum += Math.hypot(kin1[i].x - kin2[i].x, kin1[i].y - kin2[i].y);
+  // Compară Pas 1 și Pas 2 DOAR înainte de perturbație (detectează clonarea la indigo)
+  const preKin2 = shiftedNode?.perturbationTime
+    ? kin2.filter(s => s.t < shiftedNode.perturbationTime)
+    : kin2.slice(0, Math.floor(kin2.length * 0.45));
+  const preN = Math.min(kin1.length, preKin2.length);
+
+  let preDiffSum = 0;
+  for (let i = 0; i < preN; i++) {
+    preDiffSum += Math.hypot(kin1[i].x - preKin2[i].x, kin1[i].y - preKin2[i].y);
   }
-  const meanPathDiff = n > 0 ? pathDiffSum / n : 0;
+  const prePathDiff = preN >= 4 ? preDiffSum / preN : 15;
+  const cloned = preN >= 4 && prePathDiff < 4.5;
 
   let consistencyScore = 85;
-  if (speedRatio > 0.995 || (speedRatio > 0.96 && meanPathDiff < 4.5)) {
-    consistencyScore = 22; // Clonare prea fidelă între treceri
+  if (cloned || speedRatio > 0.995) {
+    consistencyScore = 10; // Clonare prea fidelă între treceri
   } else if (speedRatio >= 0.55) {
     consistencyScore = 90;
   } else {
@@ -343,8 +353,9 @@ function evaluateInvarianceAndPolling(kin1, kin2) {
   const score = Math.round(pollingScore * 0.55 + consistencyScore * 0.45);
   return {
     score,
-    passed: score >= 60,
-    raw: `dtIQR:${dtIqr.toFixed(1)}ms | sim:${Math.round(speedRatio * 100)}% | diff:${meanPathDiff.toFixed(1)}px`
+    passed: score >= 60 && !cloned,
+    cloned,
+    raw: `dtIQR:${dtIqr.toFixed(1)}ms | sim:${Math.round(speedRatio * 100)}% | preDiff:${prePathDiff.toFixed(1)}px`
   };
 }
 
