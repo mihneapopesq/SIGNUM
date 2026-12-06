@@ -281,19 +281,23 @@ export function playSyntheticStroke(points, { speed = 1 } = {}) {
 
 function bind() {
   const c = A.canvas;
-  const toPt = (ev, rect) => ({
-    x: ev.clientX - rect.left,
-    y: ev.clientY - rect.top,
-    t: ev.timeStamp,
-    pressure: ev.pressure,
-    pointerType: ev.pointerType,
-  });
+  const toPt = (ev, rect, fallbackPressure = 0.5) => {
+    const rawP = typeof ev.pressure === 'number' && !Number.isNaN(ev.pressure) ? ev.pressure : fallbackPressure;
+    return {
+      x: ev.clientX - rect.left,
+      y: ev.clientY - rect.top,
+      t: ev.timeStamp,
+      pressure: rawP > 0 ? rawP : fallbackPressure,
+      pointerType: ev.pointerType,
+    };
+  };
 
   A.on = {
     pointerdown(ev) {
       if (!ev.isPrimary || A.synth) return;
       ev.preventDefault();
-      if (begin(toPt(ev, c.getBoundingClientRect()))) {
+      const baseP = ev.pressure > 0 ? ev.pressure : 0.5;
+      if (begin(toPt(ev, c.getBoundingClientRect(), baseP))) {
         A.pointerId = ev.pointerId;
         try {
           c.setPointerCapture(ev.pointerId);
@@ -309,11 +313,12 @@ function bind() {
       // Citeste toate punctele brute ale senzorului dintre doua frame-uri (cu fallback)
       const co = ev.getCoalescedEvents ? ev.getCoalescedEvents() : [];
       const list = co.length ? co : [ev];
+      const parentP = ev.pressure > 0 ? ev.pressure : 0.5;
       if (co.length) A.stats.coalescedPoints += co.length;
       else A.stats.plainPoints += 1;
       for (const e of list) {
         if (!A.active) break;
-        move(toPt(e, rect));
+        move(toPt(e, rect, parentP));
       }
     },
     pointerup(ev) {

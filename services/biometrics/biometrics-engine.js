@@ -252,10 +252,15 @@ function evaluateJerkAndTremor(kin1, kin2) {
 }
 
 function evaluatePressure(pass1, pass2) {
-  const pressures = [...pass1, ...pass2].map(p => p.pressure ?? 0.5);
-  const pRange = Math.max(...pressures) - Math.min(...pressures);
+  const cleanPass = (pts) => pts
+    .map(p => (typeof p.pressure === "number" && !Number.isNaN(p.pressure) ? p.pressure : 0.5))
+    .filter(v => v > 0.001 && v <= 1.0);
 
-  if (pRange < 0.015) {
+  const p1 = cleanPass(pass1);
+  const p2 = cleanPass(pass2);
+  const pressures = [...p1, ...p2];
+
+  if (pressures.length < 4) {
     return {
       active: false,
       score: 0,
@@ -264,14 +269,55 @@ function evaluatePressure(pass1, pass2) {
     };
   }
 
+  const pRange = Math.max(...pressures) - Math.min(...pressures);
+  const uniqueLevels = new Set(pressures.map(v => Math.round(v * 100))).size;
+
+  // Senzor static (mouse/trackpad/touch fără forță variabilă sau doar artefacte la 0)
+  if (pRange < 0.025 || uniqueLevels < 4) {
+    return {
+      active: false,
+      score: 0,
+      passed: true,
+      raw: `N/A (static ${mean(pressures).toFixed(2)})`
+    };
+  }
+
   const pStd = stdDev(pressures);
-  const score = clamp(Math.round(50 + pStd * 240), 40, 99);
+
+  // Continuitate temporală (autocorelație lag-1 + rugozitate) pe eșantionare densă:
+  // presiunea umană evoluează lin (r1 mare), pe când Math.random() sare haotic (r1 ≈ 0, rough > 1.0)
+  const prevVals = [];
+  const nextVals = [];
+  const absDiffs = [];
+  for (const series of [p1, p2]) {
+    for (let i = 1; i < series.length; i++) {
+      prevVals.push(series[i - 1]);
+      nextVals.push(series[i]);
+      absDiffs.push(Math.abs(series[i] - series[i - 1]));
+    }
+  }
+
+  const r1 = prevVals.length >= 6 ? pearsonCorrelation(prevVals, nextVals) : 0.6;
+  const roughness = pStd > 1e-4 && absDiffs.length > 0 ? mean(absDiffs) / pStd : 0;
+
+  if (pressures.length >= 40 && (r1 < 0.25 || roughness > 1.0)) {
+    return {
+      active: true,
+      score: 20,
+      passed: false,
+      raw: `synthetic noise (r1:${r1.toFixed(2)} | std:${pStd.toFixed(3)})`
+    };
+  }
+
+  const baseScore = clamp(Math.round(50 + pStd * 240), 40, 99);
+  const smoothnessBonus = pressures.length >= 40 && r1 >= 0.6 ? 5 : 0;
+  const score = clamp(baseScore + smoothnessBonus, 40, 99);
 
   return {
     active: true,
     score,
     passed: score >= 60,
-    raw: `std: ${pStd.toFixed(3)}`
+    raw: `std:${pStd.toFixed(3)} | r1:${r1.toFixed(2)}`
   };
 }
 

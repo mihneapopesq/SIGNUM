@@ -392,9 +392,22 @@ function closeVerifyModal() {
   document.getElementById('verifyModal').classList.remove('is-open');
 }
 
+function updateXRayLegend(vizMode) {
+  const el = document.getElementById('xrayLegend');
+  if (!el) return;
+  if (vizMode === 'pressure') {
+    el.textContent = 'Color & width = relative pressure (Blue low → Amber/Red high) · Bottom chart = Pressure vs. Time (Cyan Pass 1, Pink Pass 2)';
+  } else if (vizMode === 'overlay') {
+    el.textContent = 'Cyan = Pass 1 · Green/Red = Pass 2 · Dashed white = AI shadow · Orange = node jump';
+  } else {
+    el.textContent = 'Blue = slower · Green = medium · Orange/Red = faster · Dashed white = AI shadow · Orange = node jump';
+  }
+}
+
 // X-Ray & Log-Log Power Law renderers for the separate forensic tab / window.
 function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
   if (!canvas) return;
+  updateXRayLegend(vizMode);
   const ctx = canvas.getContext('2d');
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(300, Math.floor(rect.width || 560));
@@ -413,8 +426,22 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
     return;
   }
 
+  const isPressureMode = vizMode === 'pressure';
+  const chartH = isPressureMode ? 76 : 0;
+  const plotH = isPressureMode ? Math.max(120, h - chartH - 8) : h;
+
+  const allPressures = [...(session.pass1 || []), ...(session.pass2 || [])]
+    .map((pt) => (typeof pt.pressure === 'number' && !Number.isNaN(pt.pressure) ? pt.pressure : 0.5))
+    .filter((v) => v > 0.001 && v <= 1.0);
+  const pMin = allPressures.length ? Math.min(...allPressures) : 0.5;
+  const pMax = allPressures.length ? Math.max(...allPressures) : 0.5;
+  const pRange = pMax - pMin;
+  const pAvg = allPressures.length ? allPressures.reduce((s, v) => s + v, 0) / allPressures.length : 0.5;
+  const uniqueP = new Set(allPressures.map((v) => Math.round(v * 100))).size;
+  const hasDynamicPressure = pRange >= 0.025 && uniqueP >= 4;
+
   const sx = w / (session.viewport?.width || w);
-  const sy = h / (session.viewport?.height || h);
+  const sy = plotH / (session.viewport?.height || plotH);
 
   const order = session.visitedOrder?.length ? session.visitedOrder : session.nodes.map((n) => n.id);
   const nodeMap = new Map(session.nodes.map((n) => [n.id, n]));
@@ -446,9 +473,15 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
         col = `hsl(${210 - t * 185}, 88%, 58%)`;
         lw = 2.8;
       } else if (mode === 'pressure') {
-        const pr = clamp(b.pressure ?? 0.5, 0, 1);
-        col = `hsl(${215 + pr * 120}, 85%, 60%)`;
-        lw = 1.8 + pr * 4.5;
+        if (hasDynamicPressure) {
+          const rawP = typeof b.pressure === 'number' && b.pressure > 0.001 ? b.pressure : pAvg;
+          const norm = clamp((rawP - pMin) / pRange, 0, 1);
+          col = `hsl(${210 - norm * 185}, 90%, 58%)`;
+          lw = 1.8 + norm * 5.2;
+        } else {
+          col = fallbackCol;
+          lw = 2.6;
+        }
       }
       ctx.strokeStyle = col;
       ctx.lineWidth = lw;
@@ -461,14 +494,14 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
   };
 
   drawScaled(session.pass1, vizMode === 'overlay' ? 'solid' : vizMode, 'rgba(34, 211, 238, 0.8)');
-  drawScaled(session.pass2, vizMode === 'overlay' ? 'solid' : vizMode, analysis?.isHuman ? '#34d399' : '#f87171');
+  drawScaled(session.pass2, vizMode === 'overlay' ? 'solid' : vizMode, isPressureMode && !hasDynamicPressure ? 'rgba(192, 132, 252, 0.85)' : (analysis?.isHuman ? '#34d399' : '#f87171'));
 
   session.nodes.forEach((n) => {
     ctx.fillStyle = '#2b2b31';
     ctx.strokeStyle = '#727280';
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.arc(n.x * sx, n.y * sy, 8, 0, Math.PI * 2);
+    ctx.arc(n.x * sx, n.y * sy, 7, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   });
@@ -484,16 +517,16 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
     ctx.stroke();
     ctx.fillStyle = '#e68619';
     ctx.beginPath();
-    ctx.arc(p.newX * sx, p.newY * sy, 6, 0, Math.PI * 2);
+    ctx.arc(p.newX * sx, p.newY * sy, 5.5, 0, Math.PI * 2);
     ctx.fill();
 
     const reflexRaw = analysis?.metrics?.perturbationReflex?.raw;
-    if (reflexRaw) {
+    if (reflexRaw && !isPressureMode) {
       const label = `Shift reflex: ${reflexRaw}`;
       ctx.font = '600 11px ui-monospace, monospace';
       const tw = ctx.measureText(label).width + 14;
       const bx = clamp(p.newX * sx - tw / 2, 8, w - tw - 8);
-      const by = clamp(p.newY * sy - 28, 8, h - 28);
+      const by = clamp(p.newY * sy - 28, 8, plotH - 28);
       ctx.fillStyle = 'rgba(20, 20, 24, 0.92)';
       ctx.strokeStyle = '#e68619';
       ctx.lineWidth = 1;
@@ -502,6 +535,88 @@ function renderXRayCanvas(canvas, session, analysis, vizMode = 'velocity') {
       ctx.fillStyle = '#f5f5f5';
       ctx.fillText(label, bx + 7, by + 14);
     }
+    ctx.restore();
+  }
+
+  // Dedicated Pressure vs. Time waveform panel at the bottom of the canvas in Pressure mode
+  if (isPressureMode) {
+    const gx = 8;
+    const gy = h - chartH;
+    const gw = w - 16;
+    const gh = chartH - 6;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 18, 28, 0.92)';
+    ctx.strokeStyle = '#333645';
+    ctx.lineWidth = 1;
+    ctx.fillRect(gx, gy, gw, gh);
+    ctx.strokeRect(gx, gy, gw, gh);
+
+    const padL = 30;
+    const padR = 8;
+    const padT = 18;
+    const padB = 8;
+    const innerW = gw - padL - padR;
+    const innerH = gh - padT - padB;
+
+    ctx.font = '10px ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    [1.0, 0.5, 0.0].forEach((val) => {
+      const y = gy + padT + (1 - val) * innerH;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.beginPath();
+      ctx.moveTo(gx + padL, y);
+      ctx.lineTo(gx + gw - padR, y);
+      ctx.stroke();
+      ctx.fillStyle = '#8b8fa3';
+      ctx.fillText(val.toFixed(1), gx + padL - 4, y);
+    });
+
+    const p1 = session.pass1 || [];
+    const p2 = session.pass2 || [];
+    const dur = (arr) => (arr.length > 1 ? Math.max(1, arr[arr.length - 1].t - arr[0].t) : 1);
+    const tMax = Math.max(dur(p1), dur(p2));
+
+    const plotSeries = (arr, color) => {
+      if (arr.length < 2) return;
+      const t0 = arr[0].t;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      arr.forEach((pt, i) => {
+        const val = clamp(typeof pt.pressure === 'number' && pt.pressure > 0.001 ? pt.pressure : pAvg, 0, 1);
+        const x = gx + padL + ((pt.t - t0) / tMax) * innerW;
+        const y = gy + padT + (1 - val) * innerH;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    };
+
+    plotSeries(p1, '#22d3ee');
+    plotSeries(p2, '#ff2d95');
+
+    if (p?.perturbationTime != null && p2.length > 1) {
+      const px = gx + padL + clamp((p.perturbationTime - p2[0].t) / tMax, 0, 1) * innerW;
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = 'rgba(230, 134, 25, 0.85)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(px, gy + padT);
+      ctx.lineTo(px, gy + padT + innerH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.font = '600 10px ui-monospace, monospace';
+    ctx.fillStyle = hasDynamicPressure ? '#e2e8f0' : '#f6a953';
+    const headerText = hasDynamicPressure
+      ? `Pressure vs. Time · min ${pMin.toFixed(2)} · avg ${pAvg.toFixed(2)} · max ${pMax.toFixed(2)} · Pass 1 (cyan) / Pass 2 (pink)`
+      : `Static sensor (constant ${pAvg.toFixed(2)}) · Mouse/trackpad has no variable force (auto-fallback 0% weight)`;
+    ctx.fillText(headerText, gx + padL, gy + 4, innerW);
     ctx.restore();
   }
 }
@@ -639,11 +754,11 @@ function renderXRayTab(session, res) {
     if (!row || !m) return;
     const isInactivePressure = key === 'pressureDynamics' && m.active === false;
     row.querySelector('[data-val]').textContent = m.raw || '--';
-    row.querySelector('[data-score]').textContent = isInactivePressure ? 'Auto-adjusted (0%)' : `${m.score}/100`;
+    row.querySelector('[data-score]').textContent = isInactivePressure ? 'Auto-adjusted (0% weight)' : `${m.score}/100`;
     const bar = row.querySelector('[data-bar]');
     bar.style.width = isInactivePressure ? '100%' : `${m.score}%`;
     bar.className = 'sp-meter-fill ' + (
-      isInactivePressure ? '' : (m.passed ? 'positive' : (m.score >= 45 ? 'notice' : 'negative'))
+      isInactivePressure ? 'muted' : (m.passed ? 'positive' : (m.score >= 45 ? 'notice' : 'negative'))
     );
   });
 

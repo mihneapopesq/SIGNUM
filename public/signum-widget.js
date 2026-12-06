@@ -212,19 +212,23 @@ class SignumArena {
 
   _bindEvents() {
     const c = this.canvas;
-    const toPt = (ev, rect) => ({
-      x: ev.clientX - rect.left,
-      y: ev.clientY - rect.top,
-      t: ev.timeStamp,
-      pressure: ev.pressure,
-      pointerType: ev.pointerType
-    });
+    const toPt = (ev, rect, fallbackPressure = 0.5) => {
+      const rawP = typeof ev.pressure === 'number' && !Number.isNaN(ev.pressure) ? ev.pressure : fallbackPressure;
+      return {
+        x: ev.clientX - rect.left,
+        y: ev.clientY - rect.top,
+        t: ev.timeStamp,
+        pressure: rawP > 0 ? rawP : fallbackPressure,
+        pointerType: ev.pointerType
+      };
+    };
 
     this._listeners = {
       pointerdown: (ev) => {
         if (!ev.isPrimary) return;
         ev.preventDefault();
-        if (this._begin(toPt(ev, c.getBoundingClientRect()))) {
+        const baseP = ev.pressure > 0 ? ev.pressure : 0.5;
+        if (this._begin(toPt(ev, c.getBoundingClientRect(), baseP))) {
           this.pointerId = ev.pointerId;
           try {
             c.setPointerCapture(ev.pointerId);
@@ -237,11 +241,12 @@ class SignumArena {
         const rect = c.getBoundingClientRect();
         const co = ev.getCoalescedEvents ? ev.getCoalescedEvents() : [];
         const list = co.length ? co : [ev];
+        const parentP = ev.pressure > 0 ? ev.pressure : 0.5;
         if (co.length) this.stats.coalescedPoints += co.length;
         else this.stats.plainPoints += 1;
         for (const e of list) {
           if (!this.active) break;
-          this._move(toPt(e, rect));
+          this._move(toPt(e, rect, parentP));
         }
       },
       pointerup: (ev) => {

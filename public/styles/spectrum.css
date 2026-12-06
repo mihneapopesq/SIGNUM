@@ -713,6 +713,15 @@ html, body {
 .sp-meter-fill.positive { background: var(--spectrum-positive-bright); }
 .sp-meter-fill.notice { background: var(--spectrum-notice); }
 .sp-meter-fill.negative { background: var(--spectrum-negative); }
+.sp-meter-fill.muted {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--spectrum-gray-400),
+    var(--spectrum-gray-400) 6px,
+    var(--spectrum-gray-300) 6px,
+    var(--spectrum-gray-300) 12px
+  );
+}
 
 .meter-sub {
   font-size: 11px;
