@@ -72,7 +72,10 @@ async function fetchChallenge() {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 3000);
-    const res = await fetch('/api/challenge', { signal: ctrl.signal });
+    const res = await fetch(`/api/challenge?t=${Date.now()}`, {
+      cache: 'no-store',
+      signal: ctrl.signal
+    });
     clearTimeout(timer);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
@@ -352,9 +355,7 @@ async function openVerifyModal({ freshChallenge = false } = {}) {
   const overlay = document.getElementById('popupResultOverlay');
   overlay.className = 'popup-result-overlay';
 
-  if (needsFreshChallenge(freshChallenge)) {
-    appState.challenge = await fetchChallenge();
-  }
+  appState.challenge = await fetchChallenge();
 
   appState.modalOpen = true;
   modal.classList.add('is-open');
@@ -390,6 +391,11 @@ function closeVerifyModal() {
   clearTimeout(appState.closeModalTimer);
   appState.modalOpen = false;
   document.getElementById('verifyModal').classList.remove('is-open');
+
+
+  appState.challenge = null;
+  appState.challengeConsumed = true;
+
 }
 
 function updateXRayLegend(vizMode) {
@@ -939,7 +945,7 @@ async function runLlmVisionAttack(provider = 'gemini') {
   appState.livePerturbationInfo = null;
   appState.llmAgentReport = { live: false, provider, model: label, reasoning: '', detectMs: 0, relocateMs: 0 };
 
-  await openVerifyModal({ freshChallenge: false });
+  await openVerifyModal({ freshChallenge: true });
   await sleep(120);
 
   const canvas = document.getElementById('arenaCanvas');
@@ -1031,7 +1037,7 @@ async function runBotSimulation(level) {
   }
   const numLevel = Number(level) || 1;
   appState.runningBotLevel = numLevel;
-  await openVerifyModal({ freshChallenge: false });
+  await openVerifyModal({ freshChallenge: true });
   updateStepUI(1, true);
 
   const info = getNodes();
@@ -1096,7 +1102,7 @@ async function init() {
   const handleWidgetOpen = () => {
     if (fcWidget.classList.contains('state-human')) return;
     appState.runningBotLevel = null;
-    openVerifyModal({ freshChallenge: false });
+    openVerifyModal({ freshChallenge: true });
   };
   fcWidget.addEventListener('click', handleWidgetOpen);
   fcWidget.addEventListener('keydown', (e) => {
@@ -1124,26 +1130,6 @@ async function init() {
   document.getElementById('btnCloseModal').addEventListener('click', closeVerifyModal);
   document.getElementById('verifyModal').addEventListener('click', (e) => {
     if (e.target.id === 'verifyModal') closeVerifyModal();
-  });
-
-  document.getElementById('btnReset').addEventListener('click', async () => {
-    document.getElementById('popupResultOverlay').className = 'popup-result-overlay';
-    appState.runningBotLevel = null;
-    if (needsFreshChallenge(false)) {
-      appState.challenge = await fetchChallenge();
-      resetArena(buildArenaConfig(appState.challenge));
-    } else {
-      resetArena();
-    }
-    updateStepUI(1, false);
-  });
-
-  document.getElementById('btnNewChallenge').addEventListener('click', async () => {
-    document.getElementById('popupResultOverlay').className = 'popup-result-overlay';
-    appState.runningBotLevel = null;
-    appState.challenge = await fetchChallenge();
-    resetArena(buildArenaConfig(appState.challenge));
-    updateStepUI(1, false);
   });
 
   // Demo bot simulator button (opens popup automatically and runs live attack).

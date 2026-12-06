@@ -48,16 +48,40 @@ function mulberry32(seedInt) {
 function generateConstellationFromSeed(seedHex) {
   const seedInt = parseInt(seedHex.slice(0, 8), 16) || 0x2080cafe;
   const rand = mulberry32(seedInt);
-  const nodes = [];
-  const xStep = 0.68 / 3;
-  const baseFlip = rand() > 0.5 ? 1 : -1;
+  const minDist = 0.27;
+  let pts = null;
 
-  for (let i = 0; i < 4; i++) {
-    const rx = Number(Math.max(0.14, Math.min(0.86, 0.16 + i * xStep + (rand() - 0.5) * 0.08)).toFixed(4));
-    const wave = i % 2 === 0 ? baseFlip : -baseFlip;
-    const ry = Number((wave > 0 ? 0.58 + rand() * 0.24 : 0.18 + rand() * 0.24).toFixed(4));
-    nodes.push({ id: i + 1, label: `N${i + 1}`, x: rx, y: ry, rx, ry });
+  for (let attempt = 0; attempt < 250; attempt++) {
+    const cand = [];
+    for (let guard = 0; cand.length < 4 && guard < 80; guard++) {
+      const x = 0.14 + rand() * 0.72;
+      const y = 0.22 + rand() * 0.62;
+      if (cand.every((p) => Math.hypot(x - p.x, y - p.y) >= minDist)) {
+        cand.push({ x, y });
+      }
+    }
+    if (cand.length === 4) {
+      const spreadX = Math.max(...cand.map((p) => p.x)) - Math.min(...cand.map((p) => p.x));
+      const spreadY = Math.max(...cand.map((p) => p.y)) - Math.min(...cand.map((p) => p.y));
+      if (spreadX >= 0.38 && spreadY >= 0.28) {
+        pts = cand;
+        break;
+      }
+    }
   }
+
+  if (!pts) {
+    pts = [
+      { x: 0.2, y: 0.3 }, { x: 0.78, y: 0.26 },
+      { x: 0.65, y: 0.76 }, { x: 0.25, y: 0.72 }
+    ];
+  }
+
+  const nodes = pts.map((p, i) => {
+    const rx = Number(p.x.toFixed(4));
+    const ry = Number(p.y.toFixed(4));
+    return { id: i + 1, label: `N${i + 1}`, x: rx, y: ry, rx, ry };
+  });
 
   return {
     nodes,
